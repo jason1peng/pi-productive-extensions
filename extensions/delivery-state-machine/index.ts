@@ -115,6 +115,9 @@ interface ReportArtifacts {
 	jsonWriteError?: string;
 }
 
+type SessionStrategy = "reuse" | "fresh";
+type ReviewMode = "fresh" | "verify_fix" | "clean_pass";
+
 interface DeliveryState {
 	active: boolean;
 	task?: string;
@@ -123,6 +126,10 @@ interface DeliveryState {
 	reviewRound: number;
 	maxRepairRounds: number;
 	maxPhaseRounds: PhaseRounds;
+	sessionStrategy?: SessionStrategy;
+	lastImplementRunId?: string;
+	lastReviewRunIds?: string[];
+	reviewCleanPassPending?: boolean;
 	artifactDir?: string;
 	usageAtStart?: UsageTotals;
 	cwd?: string;
@@ -146,6 +153,7 @@ interface DeliveryState {
 interface ChildLaunch extends LaunchConfig {
 	childPrompt: string;
 	launchRef?: string;
+	resumeRunId?: string;
 	acceptance: false;
 	artifact?: string;
 	output?: string;
@@ -162,6 +170,9 @@ interface NextAction {
 	model?: string;
 	thinking?: string;
 	context?: string;
+	sessionStrategy?: SessionStrategy;
+	reviewMode?: ReviewMode;
+	resumeRunId?: string;
 	acceptance?: false;
 	parallel?: ChildLaunch[];
 	childPrompt: string;
@@ -282,6 +293,10 @@ function toolStateSnapshot(state: DeliveryState): Partial<DeliveryState> {
 		updatedAt: state.updatedAt,
 	};
 	if (state.artifactDir) snapshot.artifactDir = state.artifactDir;
+	if (state.sessionStrategy) snapshot.sessionStrategy = state.sessionStrategy;
+	if (state.lastImplementRunId) snapshot.lastImplementRunId = state.lastImplementRunId;
+	if (state.lastReviewRunIds?.length) snapshot.lastReviewRunIds = [...state.lastReviewRunIds];
+	if (state.reviewCleanPassPending) snapshot.reviewCleanPassPending = state.reviewCleanPassPending;
 	if (state.cwd) snapshot.cwd = state.cwd;
 	if (state.gitBranch) snapshot.gitBranch = state.gitBranch;
 	if (state.gitRoot) snapshot.gitRoot = state.gitRoot;
@@ -550,6 +565,7 @@ interface DeliveryConfig {
 	artifactRoot?: string;
 	artifactRootBaseDir?: string;
 	maxRounds?: Partial<PhaseRounds>;
+	sessionStrategy?: SessionStrategy;
 }
 
 const DEFAULT_ARTIFACT_ROOT = path.join(os.homedir(), CONFIG_DIR_NAME, "delivery-run");
@@ -567,6 +583,7 @@ function readDeliveryConfigFile(filePath: string, artifactRootBaseDir: string): 
 			maxRepairRounds?: unknown;
 			maxRounds?: unknown;
 			phaseMaxRounds?: unknown;
+			sessionStrategy?: unknown;
 		};
 		const artifactRoot = typeof parsed.artifactRoot === "string"
 			? parsed.artifactRoot
@@ -579,9 +596,14 @@ function readDeliveryConfigFile(filePath: string, artifactRootBaseDir: string): 
 			...normalizePhaseRounds(parsed.maxRounds),
 			...normalizePhaseRounds(parsed.phaseMaxRounds),
 		};
+		const sessionStrategy: SessionStrategy | undefined =
+			parsed.sessionStrategy === "reuse" || parsed.sessionStrategy === "fresh"
+				? parsed.sessionStrategy
+				: undefined;
 		return {
 			...(artifactRoot ? { artifactRoot, artifactRootBaseDir } : {}),
 			...(Object.keys(maxRounds).length ? { maxRounds } : {}),
+			...(sessionStrategy ? { sessionStrategy } : {}),
 		};
 	} catch (error) {
 		console.error(`Warning: could not parse delivery-state-machine config ${filePath}: ${error instanceof Error ? error.message : String(error)}`);
@@ -1055,21 +1077,52 @@ function nextAction(state: DeliveryState): NextAction {
 	const promptForLaunch = (_launch: LaunchConfig) => `${PROJECT_HARNESS_PROMPT}${COMMON_CHILD_WORKFLOW_PROMPT}\n\n${config.childPrompt(context)}\n\n${AUTHORITATIVE_SOURCE_PROMPT}\n\n${projectHarnessRootContext(state)}`;
 	const launches = config.launches;
 	const [primaryLaunch] = launches;
+	const sessionStrategy: SessionStrategy = state.sessionStrategy === "reuse" ? "reuse" : "fresh";
+	const isReuseStrategy = sessionStrategy === "reuse";
+	let reviewMode: ReviewMode | undefined;
+	let primaryResumeRunId: string | undefined;
+	if (state.phase === "IMPLEMENT" && isReuseStrategy && state.pendingIssue && state.lastImplementRunId) {
+		primaryResumeRunId = state.lastImplementRunId;
+	} else if (state.phase === "REVIEW") {
+		if (state.reviewCleanPassPending) {
+			reviewMode = "clean_pass";
+		} else if (isReuseStrategy && (state.lastReviewRunIds?.length ?? 0) > 0) {
+			reviewMode = "verify_fix";
+			primaryResumeRunId = state.lastReviewRunIds?.[0];
+		} else {
+			reviewMode = "fresh";
+		}
+	}
+
 	const parallel = launches.length > 1
 		? launches.map((launch, index, allLaunches) => {
 			const artifactPath = parallelArtifactPathForLaunch(state, launch, index);
 			const attempt = phaseAttemptForStep(state, state.phase);
+			const childResumeRunId = state.phase === "REVIEW" && reviewMode === "verify_fix"
+				? state.lastReviewRunIds?.[index]
+				: undefined;
 			return {
 				...launch,
 				launchRef: deliveryLaunchRef(state, state.phase, attempt, index),
+				...(childResumeRunId ? { resumeRunId: childResumeRunId } : {}),
 				acceptance: false as const,
 				...(artifactPath ? { artifact: artifactPath, output: artifactPath, outputMode: "file-only" as const } : {}),
 				childPrompt: parallelChildPrompt(promptForLaunch(launch), state, launch, index, allLaunches.length),
 			};
 		})
 		: undefined;
-	const orchestratorInstruction = config.orchestratorInstruction(context);
-	const reportInstruction = reportInstructionForPhase(state, state.phase, launches.length);
+	let orchestratorInstruction = config.orchestratorInstruction(context);
+	if (state.phase === "IMPLEMENT" && primaryResumeRunId) {
+		orchestratorInstruction = `${orchestratorInstruction}\n\nSession reuse (resume worker): Call subagent({ action: "resume", id: "${primaryResumeRunId}", message: "Apply the repair described below and write the updated implementation artifact." }) to keep KV cache warm. If resume rejects eligibility, fall back to a fresh launch using launchRef.`;
+	} else if (state.phase === "REVIEW" && reviewMode === "verify_fix") {
+		const resumeList = (parallel?.length ? parallel.map((c, i) => `child[${i}]: ${c.resumeRunId ?? "<fresh>"}`).join(", ") : primaryResumeRunId);
+		orchestratorInstruction = `${orchestratorInstruction}\n\nTwo-stage REVIEW (stage 1 — verify fix): Resume the previous reviewer(s) (${resumeList}) via subagent({ action: "resume", id: "<runId>", message: "..." }) to verify their earlier findings and keep KV cache warm. If resume rejects eligibility, fall back to a fresh launch. Once this resumed review passes, DSM will automatically schedule a fresh clean-pass reviewer before CLOSE.`;
+	} else if (state.phase === "REVIEW" && reviewMode === "clean_pass") {
+		orchestratorInstruction = `${orchestratorInstruction}\n\nTwo-stage REVIEW (stage 2 — clean pass): The resumed reviewer verified the fixes. Now launch a FRESH reviewer (do NOT resume) for an unbiased final check before CLOSE.`;
+	}
+	const reportInstruction = isReuseStrategy
+		? `${reportInstructionForPhase(state, state.phase, launches.length)} Include subagentRunId (or stepUsage[].subagentRunId for parallel children) so DSM can resume the child on fix rounds.`
+		: reportInstructionForPhase(state, state.phase, launches.length);
 	const singleArtifact = launches.length === 1
 		? plannedArtifactPath(state, state.phase, phaseAttemptForStep(state, state.phase), primaryLaunch, undefined, 1)
 		: undefined;
@@ -1087,6 +1140,9 @@ function nextAction(state: DeliveryState): NextAction {
 		model: primaryLaunch.model,
 		thinking: primaryLaunch.thinking,
 		context: primaryLaunch.context,
+		sessionStrategy,
+		...(reviewMode ? { reviewMode } : {}),
+		...(primaryResumeRunId ? { resumeRunId: primaryResumeRunId } : {}),
 		acceptance: false,
 		parallel,
 		childPrompt: singlePrompt,
@@ -1999,7 +2055,7 @@ function applyAutoRepairDecision(state: DeliveryState, pending: PendingIssue): b
 	return true;
 }
 
-function transitionAfterReport(state: DeliveryState, params: { phase: Phase; verdict?: Verdict; summary: string; artifact?: string; recommendedDecision?: Decision }) {
+function transitionAfterReport(state: DeliveryState, params: { phase: Phase; verdict?: Verdict; summary: string; artifact?: string; recommendedDecision?: Decision; subagentRunId?: string; stepUsage?: Array<{ childIndex?: number; subagentRunId?: string }> }) {
 	addHistory(state, {
 		phase: params.phase,
 		event: "report",
@@ -2009,6 +2065,9 @@ function transitionAfterReport(state: DeliveryState, params: { phase: Phase; ver
 	});
 
 	if (params.phase === "IMPLEMENT") {
+		if (params.subagentRunId?.trim()) {
+			state.lastImplementRunId = params.subagentRunId.trim();
+		}
 		if (params.verdict === "FAIL") {
 			state.pendingIssue = {
 				// Preserve the issue that initiated a repair so a nested implementation
@@ -2025,6 +2084,7 @@ function transitionAfterReport(state: DeliveryState, params: { phase: Phase; ver
 		}
 		const repairedIssue = state.pendingIssue;
 		state.pendingIssue = undefined;
+		state.reviewCleanPassPending = false;
 		if (repairedIssue?.source === "verify") state.verifyRound += 1;
 		else if (repairedIssue?.source === "review" || repairedIssue?.source === "close") {
 			state.reviewRound += 1;
@@ -2060,11 +2120,41 @@ function transitionAfterReport(state: DeliveryState, params: { phase: Phase; ver
 
 	if (params.phase === "REVIEW") {
 		state.lastReviewVerdict = params.verdict;
+		const reportedReviewRunIds: string[] = [];
+		if (Array.isArray(params.stepUsage) && params.stepUsage.length > 0) {
+			for (const entry of params.stepUsage) {
+				if (typeof entry.subagentRunId === "string" && entry.subagentRunId.trim()) {
+					const idx = typeof entry.childIndex === "number" && entry.childIndex >= 0 ? Math.floor(entry.childIndex) : reportedReviewRunIds.length;
+					reportedReviewRunIds[idx] = entry.subagentRunId.trim();
+				}
+			}
+		} else if (params.subagentRunId?.trim()) {
+			reportedReviewRunIds.push(params.subagentRunId.trim());
+		}
 		if (isPass(params.verdict)) {
+			const wasVerifyFix = state.sessionStrategy === "reuse" && !state.reviewCleanPassPending && (state.lastReviewRunIds?.length ?? 0) > 0;
+			if (wasVerifyFix && state.reviewRound < maxRoundsForPhase(state, "REVIEW")) {
+				state.reviewCleanPassPending = true;
+				state.reviewRound += 1;
+				state.pendingIssue = undefined;
+				state.phase = "REVIEW";
+				addHistory(state, {
+					phase: "REVIEW",
+					event: "clean_pass_review",
+					summary: "Resumed reviewer verified fixes; scheduling fresh clean-pass REVIEW before CLOSE",
+					artifact: params.artifact,
+				});
+				return;
+			}
+			state.reviewCleanPassPending = false;
 			state.pendingIssue = undefined;
 			state.readyToClose = true;
 			state.phase = "CLOSE";
 			return;
+		}
+		state.reviewCleanPassPending = false;
+		if (reportedReviewRunIds.length > 0) {
+			state.lastReviewRunIds = reportedReviewRunIds;
 		}
 		const pending: PendingIssue = {
 			source: "review",
@@ -2912,6 +3002,7 @@ export default function deliveryStateMachine(pi: ExtensionAPI, runCmuxCommand: C
 			const deliveryConfig = loadDeliveryConfig(ctx, projectRoot);
 			state.maxPhaseRounds = resolveMaxPhaseRounds(deliveryConfig, params.maxRepairRounds, params.maxRounds);
 			state.maxRepairRounds = state.maxPhaseRounds.VERIFY;
+			state.sessionStrategy = deliveryConfig.sessionStrategy ?? "fresh";
 			const phaseConfigBundle = loadPhaseConfigBundle();
 			state.phaseLaunches = phaseConfigBundle.launches;
 			state.launchProfile = phaseConfigBundle.profileResolution;

@@ -11,7 +11,7 @@ import { registerWorkflowResource } from "pi-subagents/workflow-resources";
 import { addUsageTotals, collectSessionUsage as collectSharedSessionUsage, collectUsageFromSessionFile, emptyUsageTotals, subtractUsageTotals, type UsageTotals } from "../../shared/session-usage.ts";
 import { readPiSubagentMetadataFiles, resolvePiSubagentChildUsage } from "./pi-subagents-usage.ts";
 import type { DeliveryProjectMetadataV1, DeliveryReportJsonV2, DeliveryReportStep } from "../../shared/delivery-report.ts";
-import { PHASE_CONTRACTS, phaseArtifactFilename, renderPhaseArtifactMarkdown, type Verdict } from "./phase-contract.ts";
+import { PHASE_CONTRACTS, phaseArtifactContractMarkdown, phaseArtifactFilename, renderPhaseArtifactMarkdown, type Verdict } from "./phase-contract.ts";
 import { loadPhaseConfigBundle, loadPhaseConfigs, validatePhaseLaunches, type LaunchConfig, type ProfileResolution, type RunnablePhase } from "./phase-config";
 
 type Truncation = { content: string; truncated: boolean };
@@ -115,14 +115,22 @@ interface ReportArtifacts {
 	jsonWriteError?: string;
 }
 
+type SessionStrategy = "reuse" | "fresh";
+type ReviewMode = "fresh" | "verify_fix" | "clean_pass";
+
 interface DeliveryState {
 	active: boolean;
 	task?: string;
 	phase: Phase;
 	verifyRound: number;
 	reviewRound: number;
+	reviewAttempt?: number;
 	maxRepairRounds: number;
 	maxPhaseRounds: PhaseRounds;
+	sessionStrategy?: SessionStrategy;
+	lastImplementRunId?: string;
+	lastReviewRunIds?: Array<string | null>;
+	reviewCleanPassPending?: boolean;
 	artifactDir?: string;
 	usageAtStart?: UsageTotals;
 	cwd?: string;
@@ -146,6 +154,9 @@ interface DeliveryState {
 interface ChildLaunch extends LaunchConfig {
 	childPrompt: string;
 	launchRef?: string;
+	resumeRef?: string;
+	resumeRunId?: string;
+	resumePrompt?: string;
 	acceptance: false;
 	artifact?: string;
 	output?: string;
@@ -155,6 +166,7 @@ interface ChildLaunch extends LaunchConfig {
 interface NextAction {
 	phase: Phase;
 	launchRef?: string;
+	resumeRef?: string;
 	agent?: string;
 	artifact?: string;
 	output?: string;
@@ -162,6 +174,10 @@ interface NextAction {
 	model?: string;
 	thinking?: string;
 	context?: string;
+	sessionStrategy?: SessionStrategy;
+	reviewMode?: ReviewMode;
+	resumeRunId?: string;
+	resumePrompt?: string;
 	acceptance?: false;
 	parallel?: ChildLaunch[];
 	childPrompt: string;
@@ -172,6 +188,7 @@ interface NextAction {
 const START_PARAMS = Type.Object({
 	task: Type.String({ description: "Prepared delivery brief naming any authoritative source" }),
 	deliveryRoot: Type.Optional(Type.String({ description: "Absolute path to the pre-created dedicated git worktree every delivery phase must run in. The orchestrator creates the worktree; delivery never creates one. Omit only when the session cwd is already that worktree or the work is non-git." })),
+	sessionStrategy: Type.Optional(StringEnum(["reuse", "fresh"] as const, { description: "Subagent session strategy for repair and review rounds. Overrides configured default for this delivery." })),
 	maxRepairRounds: Type.Optional(Type.Number({ description: "Legacy override: maximum repair loops for every phase" })),
 	maxRounds: Type.Optional(Type.Object({
 		IMPLEMENT: Type.Optional(Type.Number({ description: "Maximum IMPLEMENT attempts before stopping" })),
@@ -268,6 +285,30 @@ function cloneState(state: DeliveryState): DeliveryState {
 	return JSON.parse(JSON.stringify(state)) as DeliveryState;
 }
 
+function normalizeRunId(value: unknown): string | undefined {
+	return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function normalizeReviewRunIds(raw: unknown): Array<string | null> | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const normalized = Array.from(raw, (entry) => normalizeRunId(entry) ?? null);
+	while (normalized.length > 0 && normalized[normalized.length - 1] === null) normalized.pop();
+	return normalized.some((entry) => entry !== null) ? normalized : undefined;
+}
+
+function reviewRunIdAt(ids: ReadonlyArray<string | null | undefined> | undefined, index: number): string | undefined {
+	return normalizeRunId(ids?.[index]);
+}
+
+function hasResumableReviewRunIds(ids: ReadonlyArray<string | null | undefined> | undefined, maxChildren?: number): boolean {
+	if (!Array.isArray(ids)) return false;
+	const limit = maxChildren === undefined ? ids.length : Math.min(ids.length, maxChildren);
+	for (let index = 0; index < limit; index += 1) {
+		if (normalizeRunId(ids[index])) return true;
+	}
+	return false;
+}
+
 function toolStateSnapshot(state: DeliveryState): Partial<DeliveryState> {
 	const snapshot: Partial<DeliveryState> = {
 		active: state.active,
@@ -275,6 +316,7 @@ function toolStateSnapshot(state: DeliveryState): Partial<DeliveryState> {
 		phase: state.phase,
 		verifyRound: state.verifyRound,
 		reviewRound: state.reviewRound,
+		...(state.reviewAttempt ? { reviewAttempt: state.reviewAttempt } : {}),
 		maxRepairRounds: state.maxRepairRounds,
 		maxPhaseRounds: state.maxPhaseRounds,
 		readyToClose: state.readyToClose,
@@ -282,6 +324,12 @@ function toolStateSnapshot(state: DeliveryState): Partial<DeliveryState> {
 		updatedAt: state.updatedAt,
 	};
 	if (state.artifactDir) snapshot.artifactDir = state.artifactDir;
+	if (state.sessionStrategy) snapshot.sessionStrategy = state.sessionStrategy;
+	const lastImplementRunId = normalizeRunId(state.lastImplementRunId);
+	if (lastImplementRunId) snapshot.lastImplementRunId = lastImplementRunId;
+	const lastReviewRunIds = normalizeReviewRunIds(state.lastReviewRunIds);
+	if (lastReviewRunIds) snapshot.lastReviewRunIds = lastReviewRunIds;
+	if (state.reviewCleanPassPending) snapshot.reviewCleanPassPending = true;
 	if (state.cwd) snapshot.cwd = state.cwd;
 	if (state.gitBranch) snapshot.gitBranch = state.gitBranch;
 	if (state.gitRoot) snapshot.gitRoot = state.gitRoot;
@@ -335,10 +383,23 @@ function normalizeState(raw?: Partial<DeliveryState>): DeliveryState {
 		: raw.active
 			? "WAITING_DECISION"
 			: "IDLE";
+	const sessionStrategy: SessionStrategy | undefined =
+		raw.sessionStrategy === "reuse" || raw.sessionStrategy === "fresh"
+			? raw.sessionStrategy
+			: undefined;
+	const reviewAttempt = normalizeRound(raw.reviewAttempt);
+	const lastImplementRunId = normalizeRunId(raw.lastImplementRunId);
+	const lastReviewRunIds = normalizeReviewRunIds(raw.lastReviewRunIds);
+	const reviewCleanPassPending = raw.reviewCleanPassPending === true;
 	const restored = {
 		...base,
 		...raw,
 		phase: restoredPhase,
+		reviewAttempt,
+		sessionStrategy,
+		lastImplementRunId,
+		lastReviewRunIds,
+		reviewCleanPassPending,
 		maxRepairRounds: maxPhaseRounds.VERIFY,
 		maxPhaseRounds,
 		...(raw.phaseLaunches !== undefined ? { phaseLaunches: validatePhaseLaunches(raw.phaseLaunches, "restored pinned phase launch bundle") } : {}),
@@ -550,6 +611,7 @@ interface DeliveryConfig {
 	artifactRoot?: string;
 	artifactRootBaseDir?: string;
 	maxRounds?: Partial<PhaseRounds>;
+	sessionStrategy?: SessionStrategy;
 }
 
 const DEFAULT_ARTIFACT_ROOT = path.join(os.homedir(), CONFIG_DIR_NAME, "delivery-run");
@@ -567,6 +629,7 @@ function readDeliveryConfigFile(filePath: string, artifactRootBaseDir: string): 
 			maxRepairRounds?: unknown;
 			maxRounds?: unknown;
 			phaseMaxRounds?: unknown;
+			sessionStrategy?: unknown;
 		};
 		const artifactRoot = typeof parsed.artifactRoot === "string"
 			? parsed.artifactRoot
@@ -579,9 +642,14 @@ function readDeliveryConfigFile(filePath: string, artifactRootBaseDir: string): 
 			...normalizePhaseRounds(parsed.maxRounds),
 			...normalizePhaseRounds(parsed.phaseMaxRounds),
 		};
+		const sessionStrategy: SessionStrategy | undefined =
+			parsed.sessionStrategy === "reuse" || parsed.sessionStrategy === "fresh"
+				? parsed.sessionStrategy
+				: undefined;
 		return {
 			...(artifactRoot ? { artifactRoot, artifactRootBaseDir } : {}),
 			...(Object.keys(maxRounds).length ? { maxRounds } : {}),
+			...(sessionStrategy ? { sessionStrategy } : {}),
 		};
 	} catch (error) {
 		console.error(`Warning: could not parse delivery-state-machine config ${filePath}: ${error instanceof Error ? error.message : String(error)}`);
@@ -954,10 +1022,79 @@ function parallelArtifactPathForLaunch(state: DeliveryState, launch: LaunchConfi
 }
 
 const DELIVERY_LAUNCH_REF_PREFIX = "DSM_LAUNCH_REF";
+const DELIVERY_RESUME_REF_PREFIX = "DSM_RESUME_REF";
 const DELIVERY_WORKFLOW_RESOURCE = "dsm.delivery-launches";
 
-function deliveryLaunchRef(state: DeliveryState, phase: RunnablePhase, attempt: number, index: number): string {
+function deliveryLaunchRef(_state: DeliveryState, phase: RunnablePhase, attempt: number, index: number): string {
 	return `${DELIVERY_LAUNCH_REF_PREFIX}:${phase}:${attempt}:${index}`;
+}
+
+function deliveryResumeRef(_state: DeliveryState, phase: RunnablePhase, attempt: number, index: number): string {
+	return `${DELIVERY_RESUME_REF_PREFIX}:${phase}:${attempt}:${index}`;
+}
+
+function latestReportedPhaseArtifact(state: DeliveryState, phase: RunnablePhase): string | undefined {
+	for (let index = state.history.length - 1; index >= 0; index -= 1) {
+		const entry = state.history[index];
+		if (entry?.event === "report" && entry.phase === phase && entry.artifact) return entry.artifact;
+	}
+	for (let index = state.steps.length - 1; index >= 0; index -= 1) {
+		const step = state.steps[index];
+		if (step?.phase === phase && step.status === "reported" && step.artifact) return step.artifact;
+	}
+	return undefined;
+}
+
+function implementResumePrompt(state: DeliveryState, attempt: number, artifactPath: string | undefined): string {
+	const pending = state.pendingIssue;
+	const evidenceLine = pending?.artifact
+		? `\nFailing gate evidence artifact (read before editing): ${pending.artifact}`
+		: "";
+	const outputContract = artifactPath
+		? `\n\nArtifact contract:\n- Write your updated result to exactly this attempt-specific path: ${artifactPath}\n- Do not overwrite earlier implementation attempt artifacts.\n- This exact planned path is required when reporting this phase.`
+		: "";
+	return `Resume IMPLEMENT for repair attempt ${attempt} as the sole writer.
+
+${phaseArtifactContractMarkdown("IMPLEMENT")}
+
+Pending ${pending?.source ?? "repair"} issue (${pending?.phase ?? "GATE"} reported ${pending?.verdict ?? "FAIL"}):
+${pending?.summary ?? "<missing pending issue summary>"}${evidenceLine}
+
+Repair instructions:
+- Make minimal code and test repairs that resolve the pending finding without expanding the accepted contract.
+- Run focused checks and the relevant fast local gate; inspect candidate completeness with git status/diff.
+- Do not commit, push, create a branch, or create an MR/PR.
+- Never call delivery_report; return results and evidence to the parent/orchestrator.
+- Include the mandatory top-level Project harness discovery and compliance section:
+${PROJECT_HARNESS_CONTRACT}${outputContract}${CHILD_PROMPT_AUTHORITY_SUFFIX}`;
+}
+
+function reviewVerifyFixResumePrompt(
+	state: DeliveryState,
+	attempt: number,
+	artifactPath: string | undefined,
+	parallelInfo?: { index: number; total: number; aggregatePath: string },
+): string {
+	const latestVerifyArtifact = latestReportedPhaseArtifact(state, "VERIFY");
+	const verifyLine = latestVerifyArtifact
+		? `\nLatest verification evidence artifact (inspect alongside the current diff): ${latestVerifyArtifact}`
+		: "";
+	const outputContract = parallelInfo
+		? `\n\nParallel phase instruction:\n- You are child ${parallelInfo.index + 1}/${parallelInfo.total} for phase REVIEW attempt ${attempt}; work independently from the other parallel child outputs.\n- Use or return this unique attempt-specific artifact path for your result: ${artifactPath ?? "<missing artifact path>"}.\n- Do not overwrite earlier review attempt artifacts or write to the planned aggregate phase artifact path ${parallelInfo.aggregatePath}; the parent/orchestrator owns it.`
+		: artifactPath
+			? `\n\nArtifact contract:\n- Write your result to exactly this attempt-specific path: ${artifactPath}\n- Do not overwrite earlier review attempt artifacts.\n- This exact planned path is required when reporting this phase.`
+			: "";
+	return `Resume REVIEW for stage 1 (verify_fix), attempt ${attempt}. Be read-only: do not edit source files or mutate git state.
+
+${phaseArtifactContractMarkdown("REVIEW")}${verifyLine}
+
+Verify-fix instructions:
+- Re-inspect the current worktree diff (git status/diff) and latest verification evidence independently.
+- Verify whether the findings from your previous review are resolved, and check whether the repair introduced regressions or candidate-completeness gaps.
+- Keep the accepted adjudication boundary: return FAIL only for a supported must-fix finding with the violated requirement/invariant, realistic supported-model reproducer, and safeguard/test gap; keep unsupported/optional hardening as non-blocking notes.
+- Never call delivery_report; return findings and evidence to the parent/orchestrator.
+- Include the mandatory top-level Project harness discovery and compliance section:
+${PROJECT_HARNESS_CONTRACT}${outputContract}${CHILD_PROMPT_AUTHORITY_SUFFIX}`;
 }
 
 function parallelChildPrompt(basePrompt: string, state: DeliveryState, launch: LaunchConfig, index: number, total: number): string {
@@ -1055,38 +1192,95 @@ function nextAction(state: DeliveryState): NextAction {
 	const promptForLaunch = (_launch: LaunchConfig) => `${PROJECT_HARNESS_PROMPT}${COMMON_CHILD_WORKFLOW_PROMPT}\n\n${config.childPrompt(context)}\n\n${AUTHORITATIVE_SOURCE_PROMPT}\n\n${projectHarnessRootContext(state)}`;
 	const launches = config.launches;
 	const [primaryLaunch] = launches;
+	const attempt = phaseAttemptForStep(state, state.phase);
+	const singleArtifact = launches.length === 1
+		? plannedArtifactPath(state, state.phase, attempt, primaryLaunch, undefined, 1)
+		: undefined;
+	const sessionStrategy: SessionStrategy = state.sessionStrategy === "reuse" ? "reuse" : "fresh";
+	const isReuseStrategy = sessionStrategy === "reuse";
+	let reviewMode: ReviewMode | undefined;
+	let primaryResumeRunId: string | undefined;
+	const normalizedImplementRunId = normalizeRunId(state.lastImplementRunId);
+	if (state.phase === "IMPLEMENT" && isReuseStrategy && state.pendingIssue && normalizedImplementRunId) {
+		primaryResumeRunId = normalizedImplementRunId;
+	} else if (state.phase === "REVIEW") {
+		if (state.reviewCleanPassPending) {
+			reviewMode = "clean_pass";
+		} else if (isReuseStrategy && hasResumableReviewRunIds(state.lastReviewRunIds, launches.length)) {
+			reviewMode = "verify_fix";
+			primaryResumeRunId = reviewRunIdAt(state.lastReviewRunIds, 0);
+		} else {
+			reviewMode = "fresh";
+		}
+	}
+
+	const aggregatePath = state.artifactDir
+		? path.join(state.artifactDir, phaseArtifactFilename(state.phase, attempt))
+		: phaseArtifactFilename(state.phase, attempt);
 	const parallel = launches.length > 1
 		? launches.map((launch, index, allLaunches) => {
 			const artifactPath = parallelArtifactPathForLaunch(state, launch, index);
-			const attempt = phaseAttemptForStep(state, state.phase);
+			const childResumeRunId = state.phase === "REVIEW" && reviewMode === "verify_fix"
+				? reviewRunIdAt(state.lastReviewRunIds, index)
+				: undefined;
+			const childResumeRef = childResumeRunId ? deliveryResumeRef(state, state.phase, attempt, index) : undefined;
+			const childResumePrompt = childResumeRunId
+				? reviewVerifyFixResumePrompt(state, attempt, artifactPath, { index, total: allLaunches.length, aggregatePath })
+				: undefined;
 			return {
 				...launch,
 				launchRef: deliveryLaunchRef(state, state.phase, attempt, index),
+				...(childResumeRef ? { resumeRef: childResumeRef } : {}),
+				...(childResumeRunId ? { resumeRunId: childResumeRunId } : {}),
+				...(childResumePrompt ? { resumePrompt: childResumePrompt } : {}),
 				acceptance: false as const,
 				...(artifactPath ? { artifact: artifactPath, output: artifactPath, outputMode: "file-only" as const } : {}),
 				childPrompt: parallelChildPrompt(promptForLaunch(launch), state, launch, index, allLaunches.length),
 			};
 		})
 		: undefined;
-	const orchestratorInstruction = config.orchestratorInstruction(context);
-	const reportInstruction = reportInstructionForPhase(state, state.phase, launches.length);
-	const singleArtifact = launches.length === 1
-		? plannedArtifactPath(state, state.phase, phaseAttemptForStep(state, state.phase), primaryLaunch, undefined, 1)
-		: undefined;
-	const childPrompt = promptForLaunch(primaryLaunch);
-	const attempt = phaseAttemptForStep(state, state.phase);
 	const launchRef = deliveryLaunchRef(state, state.phase, attempt, 0);
+	const primaryResumeRef = !parallel && primaryResumeRunId ? deliveryResumeRef(state, state.phase, attempt, 0) : undefined;
+	const primaryResumePrompt = !parallel && primaryResumeRunId
+		? (state.phase === "IMPLEMENT"
+			? implementResumePrompt(state, attempt, singleArtifact)
+			: reviewVerifyFixResumePrompt(state, attempt, singleArtifact))
+		: undefined;
+	let orchestratorInstruction = config.orchestratorInstruction(context);
+	if (state.phase === "IMPLEMENT" && primaryResumeRunId && primaryResumeRef) {
+		orchestratorInstruction = `${orchestratorInstruction}\n\nSession reuse (resume worker): Call subagent({ action: "resume", id: "${primaryResumeRunId}", message: "${primaryResumeRef}" }) to keep KV cache warm; DSM resolves the repair prompt, sticky worktree cwd, and exact attempt-specific output path (${singleArtifact ?? "planned artifact"}). If resume rejects eligibility, fall back to a fresh launch using task="${launchRef}".`;
+	} else if (state.phase === "REVIEW" && reviewMode === "verify_fix") {
+		if (parallel?.length) {
+			const preferredRefs = parallel.map((c) => `"${c.resumeRef ?? c.launchRef}"`).join(", ");
+			const fallbackRefs = parallel.map((c) => `"${c.launchRef}"`).join(", ");
+			const resumeList = parallel.map((c, i) => `child[${i}]: ${c.resumeRunId ? `${c.resumeRunId} (${c.resumeRef})` : `<fresh> (${c.launchRef})`}`).join(", ");
+			orchestratorInstruction = `${orchestratorInstruction}\n\nTwo-stage REVIEW (stage 1 — verify fix): Resume the previous reviewer(s) (${resumeList}) via one subagent call with { workflow: "${DELIVERY_WORKFLOW_RESOURCE}", args: { launchRefs: [${preferredRefs}] }, async: true } to verify earlier findings with warm KV cache and exact attempt-specific output paths. If resume rejects eligibility, fall back to fresh launches with args.launchRefs=[${fallbackRefs}]. Once this stage passes, DSM will automatically schedule a fresh clean-pass REVIEW before CLOSE.`;
+		} else if (primaryResumeRunId && primaryResumeRef) {
+			orchestratorInstruction = `${orchestratorInstruction}\n\nTwo-stage REVIEW (stage 1 — verify fix): Resume the previous reviewer (${primaryResumeRunId}) via subagent({ action: "resume", id: "${primaryResumeRunId}", message: "${primaryResumeRef}" }) to verify earlier findings with warm KV cache and exact attempt-specific output path (${singleArtifact ?? "planned artifact"}). If resume rejects eligibility, fall back to a fresh launch using task="${launchRef}". Once this stage passes, DSM will automatically schedule a fresh clean-pass reviewer before CLOSE.`;
+		}
+	} else if (state.phase === "REVIEW" && reviewMode === "clean_pass") {
+		orchestratorInstruction = `${orchestratorInstruction}\n\nTwo-stage REVIEW (stage 2 — clean pass): The resumed reviewer(s) verified the fixes. Now launch FRESH unbiased reviewer(s) (do NOT resume; resuming prior reviewer sessions is blocked in clean_pass) for a final check before CLOSE.`;
+	}
+	const reportInstruction = isReuseStrategy && (state.phase === "IMPLEMENT" || state.phase === "REVIEW")
+		? `${reportInstructionForPhase(state, state.phase, launches.length)} Include subagentRunId (or stepUsage[].subagentRunId for parallel children) when available so DSM can resume the latest child run on fix rounds.`
+		: reportInstructionForPhase(state, state.phase, launches.length);
+	const childPrompt = promptForLaunch(primaryLaunch);
 	const singlePrompt = singleArtifact
 		? `${childPrompt}\n\nArtifact contract:\n- Write your result to exactly this path: ${singleArtifact}\n- This exact planned path is required when reporting this phase.${CHILD_PROMPT_AUTHORITY_SUFFIX}`
 		: `${childPrompt}${CHILD_PROMPT_AUTHORITY_SUFFIX}`;
 	return {
 		phase: state.phase,
 		launchRef,
+		...(primaryResumeRef ? { resumeRef: primaryResumeRef } : {}),
 		agent: primaryLaunch.agent,
 		...(singleArtifact ? { artifact: singleArtifact, output: singleArtifact, outputMode: "file-only" as const } : {}),
 		model: primaryLaunch.model,
 		thinking: primaryLaunch.thinking,
 		context: primaryLaunch.context,
+		sessionStrategy,
+		...(reviewMode ? { reviewMode } : {}),
+		...(primaryResumeRunId ? { resumeRunId: primaryResumeRunId } : {}),
+		...(primaryResumePrompt ? { resumePrompt: primaryResumePrompt } : {}),
 		acceptance: false,
 		parallel,
 		childPrompt: singlePrompt,
@@ -1103,10 +1297,10 @@ function toolNextAction(state: DeliveryState, onPlannedAction?: (action: NextAct
 	const action = nextAction(state);
 	onPlannedAction?.(action);
 	if (exposeChildPromptsToCaller()) return action as unknown as Record<string, unknown>;
-	const { childPrompt: _childPrompt, parallel, ...single } = action;
+	const { childPrompt: _childPrompt, resumePrompt: _resumePrompt, parallel, ...single } = action;
 	return {
 		...single,
-		...(parallel ? { parallel: parallel.map(({ childPrompt: _parallelPrompt, ...launch }) => launch) } : {}),
+		...(parallel ? { parallel: parallel.map(({ childPrompt: _parallelPrompt, resumePrompt: _parallelResumePrompt, ...launch }) => launch) } : {}),
 	};
 }
 
@@ -1114,6 +1308,13 @@ function parseDeliveryLaunchRef(value: unknown): { phase: RunnablePhase; attempt
 	if (typeof value !== "string" || !value.startsWith(`${DELIVERY_LAUNCH_REF_PREFIX}:`)) return undefined;
 	const match = new RegExp(`^${DELIVERY_LAUNCH_REF_PREFIX}:(IMPLEMENT|VERIFY|REVIEW|CLOSE|RETRO):(\\d+):(\\d+)$`).exec(value);
 	if (!match) return { error: `invalid delivery launch reference ${value}; use the exact launchRef returned by delivery_next.` };
+	return { phase: match[1] as RunnablePhase, attempt: Number(match[2]), index: Number(match[3]) };
+}
+
+function parseDeliveryResumeRef(value: unknown): { phase: RunnablePhase; attempt: number; index: number } | { error: string } | undefined {
+	if (typeof value !== "string" || !value.startsWith(`${DELIVERY_RESUME_REF_PREFIX}:`)) return undefined;
+	const match = new RegExp(`^${DELIVERY_RESUME_REF_PREFIX}:(IMPLEMENT|VERIFY|REVIEW|CLOSE|RETRO):(\\d+):(\\d+)$`).exec(value);
+	if (!match) return { error: `invalid delivery resume reference ${value}; use the exact resumeRef returned by delivery_next.` };
 	return { phase: match[1] as RunnablePhase, attempt: Number(match[2]), index: Number(match[3]) };
 }
 
@@ -1129,6 +1330,24 @@ function canonicalizeSubagentLaunch(target: Record<string, unknown>, launch: Chi
 	else target.thinking = launch.thinking;
 	target.cwd = state.cwd;
 	target.task = launch.childPrompt;
+}
+
+function canonicalizeSubagentResumeLaunch(target: Record<string, unknown>, launch: ChildLaunch, state: DeliveryState): void {
+	target.action = "resume";
+	target.id = launch.resumeRunId;
+	target.message = launch.resumePrompt;
+	target.acceptance = false;
+	if (launch.output === undefined) delete target.output;
+	else target.output = launch.output;
+	if (launch.outputMode === undefined) delete target.outputMode;
+	else target.outputMode = launch.outputMode;
+	target.cwd = state.cwd;
+	delete target.runId;
+	delete target.agent;
+	delete target.task;
+	delete target.model;
+	delete target.thinking;
+	delete target.context;
 }
 
 interface DeliveryWorkflowPlan {
@@ -1156,38 +1375,64 @@ function resolveDeliveryWorkflowResource(
 		return { error: `DSM delivery workflow requires exactly ${expected.length} launch reference${expected.length === 1 ? "" : "s"} from the current delivery_next response.` };
 	}
 
-	const selected = new Map<number, ChildLaunch>();
+	const selected = new Map<number, { launch: ChildLaunch; mode: "fresh" | "resume" }>();
 	for (const value of launchRefs) {
 		if (typeof value !== "string") return { error: "Every DSM delivery launch reference must be a string." };
-		const parsed = parseDeliveryLaunchRef(value);
-		if (!parsed) return { error: `Invalid DSM delivery launch reference ${value}; use the exact launchRef returned by delivery_next.` };
+		const resumeParsed = parseDeliveryResumeRef(value);
+		const launchParsed = resumeParsed ? undefined : parseDeliveryLaunchRef(value);
+		const parsed = resumeParsed ?? launchParsed;
+		const mode: "fresh" | "resume" = resumeParsed ? "resume" : "fresh";
+		if (!parsed) return { error: `Invalid DSM delivery launch reference ${value}; use the exact launchRef or resumeRef returned by delivery_next.` };
 		if ("error" in parsed) return { error: parsed.error };
 		if (parsed.phase !== state.phase || parsed.attempt !== attempt) {
-			return { error: `Stale DSM delivery launch reference ${value}; call delivery_next for the current phase and attempt.` };
+			return { error: `Stale DSM delivery ${mode === "resume" ? "resume" : "launch"} reference ${value}; call delivery_next for the current phase and attempt.` };
 		}
 		if (parsed.index < 0 || parsed.index >= expected.length || selected.has(parsed.index)) {
-			return { error: `DSM delivery launch reference ${value} is not a unique planned launch; use each launchRef exactly once.` };
+			return { error: `DSM delivery launch reference ${value} is not a unique planned launch; use each planned child reference exactly once.` };
 		}
-		if (value !== deliveryLaunchRef(state, state.phase, attempt, parsed.index)) {
-			return { error: `DSM delivery launch reference ${value} is not canonical; use the exact launchRef returned by delivery_next.` };
+		const canonicalRef = mode === "resume"
+			? deliveryResumeRef(state, state.phase, attempt, parsed.index)
+			: deliveryLaunchRef(state, state.phase, attempt, parsed.index);
+		if (value !== canonicalRef) {
+			return { error: `DSM delivery launch reference ${value} is not canonical; use the exact reference returned by delivery_next.` };
 		}
 		const launch = expected[parsed.index];
 		if (!launch?.agent || !launch.childPrompt) return { error: `DSM delivery launch reference ${value} has no complete planned launch.` };
-		selected.set(parsed.index, launch);
+		if (mode === "resume") {
+			if (state.phase === "REVIEW" && state.reviewCleanPassPending) {
+				return { error: `REVIEW stage 2 (clean_pass) requires fresh launch references; do not pass ${value}.` };
+			}
+			if (!launch.resumeRunId || !launch.resumePrompt) {
+				return { error: `DSM delivery resume reference ${value} has no resumable run id; use ${launch.launchRef ?? deliveryLaunchRef(state, state.phase, attempt, parsed.index)} instead.` };
+			}
+		}
+		selected.set(parsed.index, { launch, mode });
 	}
 	if (selected.size !== expected.length) return { error: "DSM delivery launch references must cover every planned launch exactly once." };
 
-	const calls = expected.map((launch, index) => ({
-		key: `dsm-${state.phase.toLowerCase()}-${attempt}-${index}`,
-		agent: launch.agent,
-		task: launch.childPrompt,
-		...(launch.model ? { model: launch.thinking ? `${launch.model}:${launch.thinking}` : launch.model } : {}),
-		...(launch.thinking ? { thinking: launch.thinking } : {}),
-		...(launch.context ? { context: launch.context } : {}),
-		acceptance: false,
-		...(launch.output ? { output: launch.output, outputMode: launch.outputMode ?? "file-only" } : {}),
-		...(state.cwd ? { cwd: state.cwd } : {}),
-	}));
+	const calls = expected.map((launch, index) => {
+		const entry = selected.get(index)!;
+		if (entry.mode === "resume" && launch.resumeRunId && launch.resumePrompt) {
+			return {
+				key: `dsm-${state.phase.toLowerCase()}-${attempt}-${index}-resume`,
+				resume: launch.resumeRunId,
+				task: launch.resumePrompt,
+				acceptance: false,
+				...(launch.output ? { output: launch.output, outputMode: launch.outputMode ?? "file-only" } : {}),
+			};
+		}
+		return {
+			key: `dsm-${state.phase.toLowerCase()}-${attempt}-${index}`,
+			agent: launch.agent,
+			task: launch.childPrompt,
+			...(launch.model ? { model: launch.thinking ? `${launch.model}:${launch.thinking}` : launch.model } : {}),
+			...(launch.thinking ? { thinking: launch.thinking } : {}),
+			...(launch.context ? { context: launch.context } : {}),
+			acceptance: false,
+			...(launch.output ? { output: launch.output, outputMode: launch.outputMode ?? "file-only" } : {}),
+			...(state.cwd ? { cwd: state.cwd } : {}),
+		};
+	});
 	return { script: `return runs.all(${JSON.stringify(calls)});` };
 }
 
@@ -1220,7 +1465,10 @@ function deliveryWorkflowCwdGuard(root: string): string {
 function canonicalizeDeliverySubagentCwd(state: DeliveryState, input: unknown): void {
 	if (!isRunnablePhase(state.phase) || !state.cwd || !input || typeof input !== "object" || Array.isArray(input)) return;
 	const inputRecord = input as Record<string, unknown>;
-	if (typeof inputRecord.action === "string") return;
+	if (typeof inputRecord.action === "string") {
+		if (inputRecord.action === "resume") inputRecord.cwd = state.cwd;
+		return;
+	}
 	inputRecord.cwd = state.cwd;
 	if (Array.isArray(inputRecord.tasks)) {
 		for (const task of inputRecord.tasks) {
@@ -1250,8 +1498,13 @@ function validateNestedDeliveryLaunchRefs(state: DeliveryState, input: unknown):
 	if (!isRunnablePhase(state.phase) || !input || typeof input !== "object" || Array.isArray(input)) return undefined;
 	const inputRecord = input as Record<string, unknown>;
 	if (inputRecord.workflow === DELIVERY_WORKFLOW_RESOURCE) return undefined;
-	if (typeof inputRecord.workflowScript === "string" && inputRecord.workflowScript.includes(`${DELIVERY_LAUNCH_REF_PREFIX}:`)) {
-		return `Nested delivery launch references must use workflow=${DELIVERY_WORKFLOW_RESOURCE} with the exact launchRefs returned by delivery_next.`;
+	if (typeof inputRecord.workflowScript === "string") {
+		if (inputRecord.workflowScript.includes(`${DELIVERY_LAUNCH_REF_PREFIX}:`) || inputRecord.workflowScript.includes(`${DELIVERY_RESUME_REF_PREFIX}:`)) {
+			return `Nested delivery launch references must use workflow=${DELIVERY_WORKFLOW_RESOURCE} with the exact launchRefs returned by delivery_next.`;
+		}
+		if (state.phase === "REVIEW" && state.reviewCleanPassPending && /\bresume\s*:/.test(inputRecord.workflowScript)) {
+			return "Delivery launch blocked: REVIEW stage 2 (clean_pass) requires fresh unbiased reviewer(s); do not resume a prior reviewer session.";
+		}
 	}
 	return undefined;
 }
@@ -1259,11 +1512,82 @@ function validateNestedDeliveryLaunchRefs(state: DeliveryState, input: unknown):
 function materializeDeliveryLaunchRefs(state: DeliveryState, input: unknown): string | undefined {
 	if (!isRunnablePhase(state.phase) || !input || typeof input !== "object" || Array.isArray(input)) return undefined;
 	const inputRecord = input as Record<string, unknown>;
-	if (typeof inputRecord.action === "string" || inputRecord.workflow === DELIVERY_WORKFLOW_RESOURCE) return undefined;
+	if (inputRecord.workflow === DELIVERY_WORKFLOW_RESOURCE) return undefined;
 	const action = nextAction(state);
 	const expected = action.parallel?.length ? action.parallel : [action as ChildLaunch];
+	const currentAttempt = phaseAttemptForStep(state, state.phase);
+
+	if (state.phase === "REVIEW" && state.reviewCleanPassPending) {
+		const hasResumeRef = Boolean(
+			parseDeliveryResumeRef(inputRecord.message)
+			?? parseDeliveryResumeRef(inputRecord.task)
+			?? (Array.isArray(inputRecord.tasks) && inputRecord.tasks.some((item) => item && typeof item === "object" && parseDeliveryResumeRef((item as Record<string, unknown>).task))),
+		);
+		if (inputRecord.action === "resume" || hasResumeRef) {
+			return "Delivery launch blocked: REVIEW stage 2 (clean_pass) requires fresh unbiased reviewer(s); do not resume a prior reviewer session.";
+		}
+	}
+
+	if (typeof inputRecord.action === "string") {
+		if (inputRecord.action !== "resume") return undefined;
+		const parsedResumeRef = parseDeliveryResumeRef(inputRecord.message) ?? parseDeliveryResumeRef(inputRecord.task);
+		const resumeRefToken = parseDeliveryResumeRef(inputRecord.message) ? inputRecord.message : inputRecord.task;
+		const requestedId = normalizeRunId(inputRecord.id) ?? normalizeRunId(inputRecord.runId);
+		const matchingExpectedIndex = requestedId ? expected.findIndex((launch) => launch.resumeRunId === requestedId) : -1;
+		if (parsedResumeRef) {
+			if ("error" in parsedResumeRef) return parsedResumeRef.error;
+			if (expected.length > 1) {
+				return `Parallel delivery resume references must use workflow=${DELIVERY_WORKFLOW_RESOURCE} with args.launchRefs.`;
+			}
+			if (parsedResumeRef.phase !== state.phase || parsedResumeRef.attempt !== currentAttempt) {
+				return `stale delivery resume reference ${String(resumeRefToken)}; call delivery_next for the current phase and attempt.`;
+			}
+			const launch = expected[parsedResumeRef.index];
+			if (parsedResumeRef.index !== 0 || !launch?.resumeRunId || !launch.resumePrompt) {
+				return `delivery resume reference ${String(resumeRefToken)} has no resumable run id; fall back to launchRef ${expected[0]?.launchRef ?? ""}.`;
+			}
+			if (requestedId && requestedId !== launch.resumeRunId) {
+				return `Delivery resume blocked: id=${requestedId} does not match planned resumeRunId=${launch.resumeRunId}.`;
+			}
+			canonicalizeSubagentResumeLaunch(inputRecord, launch, state);
+			return undefined;
+		}
+		if (matchingExpectedIndex >= 0) {
+			if (expected.length > 1) {
+				return `Parallel delivery resume launches must use workflow=${DELIVERY_WORKFLOW_RESOURCE} with args.launchRefs containing each planned resumeRef (or launchRef fallback).`;
+			}
+			canonicalizeSubagentResumeLaunch(inputRecord, expected[0]!, state);
+			return undefined;
+		}
+		return undefined;
+	}
+
 	const rawTasks = Array.isArray(inputRecord.tasks) ? inputRecord.tasks : [inputRecord];
 	const taskRecords = rawTasks.filter((task): task is Record<string, unknown> => Boolean(task) && typeof task === "object" && !Array.isArray(task));
+	const parsedResumeTasks = taskRecords.map((task) => parseDeliveryResumeRef(task.task));
+	if (parsedResumeTasks.some(Boolean)) {
+		if (Array.isArray(inputRecord.tasks) || expected.length > 1) {
+			return `Parallel delivery resume references must use workflow=${DELIVERY_WORKFLOW_RESOURCE} with args.launchRefs.`;
+		}
+		const resumeRef = parsedResumeTasks[0];
+		if (!resumeRef || "error" in resumeRef) {
+			return (resumeRef && "error" in resumeRef ? resumeRef.error : undefined)
+				?? "invalid delivery resume reference; use the exact resumeRef returned by delivery_next.";
+		}
+		if (resumeRef.phase !== state.phase || resumeRef.attempt !== currentAttempt) {
+			return `stale delivery resume reference ${String(taskRecords[0]?.task)}; call delivery_next for the current phase and attempt.`;
+		}
+		const launch = expected[resumeRef.index];
+		if (resumeRef.index !== 0 || !launch?.resumeRunId || !launch.resumePrompt) {
+			return `delivery resume reference ${String(taskRecords[0]?.task)} has no resumable run id; fall back to launchRef ${expected[0]?.launchRef ?? ""}.`;
+		}
+		const requestedId = normalizeRunId(inputRecord.id) ?? normalizeRunId(inputRecord.runId);
+		if (requestedId && requestedId !== launch.resumeRunId) {
+			return `Delivery resume blocked: id=${requestedId} does not match planned resumeRunId=${launch.resumeRunId}.`;
+		}
+		canonicalizeSubagentResumeLaunch(inputRecord, launch, state);
+		return undefined;
+	}
 	const parsed = taskRecords.map((task) => parseDeliveryLaunchRef(task.task));
 	if (!parsed.some(Boolean)) return undefined;
 	if (Array.isArray(inputRecord.tasks) && expected.length > 1) {
@@ -1420,10 +1744,24 @@ function validateSubagentLaunchPrompt(state: DeliveryState, input: unknown): str
 	return undefined;
 }
 
+function completedPhaseReports(state: DeliveryState, phase: RunnablePhase): number {
+	const fromHistory = state.history.filter((entry) => entry.event === "report" && entry.phase === phase).length;
+	let maxReportedStepAttempt = 0;
+	for (const step of state.steps) {
+		if (step.phase === phase && step.status === "reported" && step.attempt > maxReportedStepAttempt) {
+			maxReportedStepAttempt = step.attempt;
+		}
+	}
+	return Math.max(fromHistory, maxReportedStepAttempt);
+}
+
 function phaseAttemptForStep(state: DeliveryState, phase: RunnablePhase): number {
 	if (phase === "IMPLEMENT") return implementationAttempt(state);
 	if (phase === "VERIFY") return Math.max(1, state.verifyRound || 1);
-	if (phase === "REVIEW") return Math.max(1, state.reviewRound || 1);
+	if (phase === "REVIEW") {
+		const nextFromCompleted = completedPhaseReports(state, "REVIEW") + (state.active && state.phase === "REVIEW" ? 1 : 0);
+		return Math.max(1, state.reviewRound || 1, state.reviewAttempt ?? 0, nextFromCompleted);
+	}
 	return state.history.filter((entry) => entry.event === "report" && entry.phase === phase).length + 1;
 }
 
@@ -1546,9 +1884,18 @@ function applySubagentMetaUsage(state: DeliveryState, ctx: ExtensionContext, ste
 		step.usageResolutionReason = result.reason;
 		step.usageIdentity = result.identity;
 		if (result.status === "resolved" && result.usage) {
-			applyExplicitUsageToStep(step, result.usage, { attribution: "exact", source: "subagent", subagentRunId: result.runId, subagentSessionFile: result.transcriptPath });
-		} else if (!stepHasUsableUsageDelta(step)) {
-			step.usageAttribution = "unavailable";
+			applyExplicitUsageToStep(step, result.usage, {
+				attribution: "exact",
+				source: "subagent",
+				subagentRunId: result.runId ?? step.subagentRunId,
+				subagentSessionFile: result.transcriptPath ?? step.subagentSessionFile,
+			});
+		} else {
+			if (result.runId && !step.subagentRunId) step.subagentRunId = result.runId;
+			if (result.transcriptPath && !step.subagentSessionFile) step.subagentSessionFile = result.transcriptPath;
+			if (!stepHasUsableUsageDelta(step)) {
+				step.usageAttribution = "unavailable";
+			}
 		}
 	}
 }
@@ -1822,26 +2169,43 @@ function applyExplicitReportUsage(ctx: ExtensionContext, state: DeliveryState, s
 	let changed = false;
 	const stepUsage = Array.isArray(params.stepUsage) ? params.stepUsage : [];
 	for (const input of stepUsage) {
-		const usage = resolveReportInputUsage(ctx, input);
-		if (!usage) continue;
 		const targets = steps.filter((step) => stepUsageInputMatchesStep(state, input, step));
+		const explicitRunId = normalizeRunId(input.subagentRunId);
+		const explicitSessionFile = typeof input.subagentSessionFile === "string" && input.subagentSessionFile.trim()
+			? input.subagentSessionFile.trim()
+			: undefined;
+		const usage = resolveReportInputUsage(ctx, input);
 		for (const step of targets) {
-			changed = applyExplicitUsageToStep(step, usage, {
-				attribution: input.usageAttribution,
-				source: input.usageSource,
-				subagentRunId: input.subagentRunId,
-				subagentSessionFile: input.subagentSessionFile,
-			}) || changed;
+			if (usage) {
+				changed = applyExplicitUsageToStep(step, usage, {
+					attribution: input.usageAttribution,
+					source: input.usageSource,
+					subagentRunId: explicitRunId ?? step.subagentRunId,
+					subagentSessionFile: explicitSessionFile ?? step.subagentSessionFile,
+				}) || changed;
+			} else {
+				if (explicitRunId) step.subagentRunId = explicitRunId;
+				if (explicitSessionFile) step.subagentSessionFile = explicitSessionFile;
+			}
 		}
 	}
+	const explicitRunId = normalizeRunId(params.subagentRunId);
+	const explicitSessionFile = typeof params.subagentSessionFile === "string" && params.subagentSessionFile.trim()
+		? params.subagentSessionFile.trim()
+		: undefined;
 	const usage = resolveReportInputUsage(ctx, params);
-	if (usage && steps.length === 1) {
-		changed = applyExplicitUsageToStep(steps[0]!, usage, {
-			attribution: params.usageAttribution,
-			source: params.usageSource,
-			subagentRunId: params.subagentRunId,
-			subagentSessionFile: params.subagentSessionFile,
-		}) || changed;
+	if (steps.length === 1) {
+		if (usage) {
+			changed = applyExplicitUsageToStep(steps[0]!, usage, {
+				attribution: params.usageAttribution,
+				source: params.usageSource,
+				subagentRunId: explicitRunId ?? steps[0]!.subagentRunId,
+				subagentSessionFile: explicitSessionFile ?? steps[0]!.subagentSessionFile,
+			}) || changed;
+		} else {
+			if (explicitRunId) steps[0]!.subagentRunId = explicitRunId;
+			if (explicitSessionFile) steps[0]!.subagentSessionFile = explicitSessionFile;
+		}
 	}
 	return changed;
 }
@@ -1968,9 +2332,19 @@ function formatNextAction(state: DeliveryState): string {
 	const launch = action.parallel?.length
 		? `parallel (${action.parallel.length}): ${action.parallel.map(launchOne).join(" | ")}`
 		: launchOne(action);
-	const launchInstruction = action.parallel?.length
-		? `launchRefs: call subagent once with { workflow: "${DELIVERY_WORKFLOW_RESOURCE}", args: { launchRefs: [${action.parallel.map((item) => `"${item.launchRef}"`).join(", ")}] }, async: true }. DSM resolves every canonical childPrompt, model, settings, cwd, and output path before execution.`
-		: `launchRef: pass the exact task=${action.launchRef} value as the subagent task field; DSM resolves the canonical childPrompt, settings, cwd, and output path before execution`;
+	let launchInstruction: string;
+	if (action.parallel?.length) {
+		const preferredRefs = action.parallel.map((item) => `"${item.resumeRef ?? item.launchRef}"`).join(", ");
+		const hasAnyResume = action.parallel.some((item) => Boolean(item.resumeRef));
+		const fallbackHint = hasAnyResume
+			? ` Fallback to fresh launches with args.launchRefs=[${action.parallel.map((item) => `"${item.launchRef}"`).join(", ")}] if resume rejects eligibility.`
+			: "";
+		launchInstruction = `launchRefs: call subagent once with { workflow: "${DELIVERY_WORKFLOW_RESOURCE}", args: { launchRefs: [${preferredRefs}] }, async: true }. DSM resolves every canonical prompt, model, settings, cwd, and output path before execution.${fallbackHint}`;
+	} else if (action.resumeRef && action.resumeRunId) {
+		launchInstruction = `resumeRef: call subagent with { action: "resume", id: "${action.resumeRunId}", message: "${action.resumeRef}" } (or fallback task=${action.launchRef} if resume rejects eligibility); DSM resolves the canonical repair/verify-fix prompt, settings, cwd, and attempt-specific output path before execution`;
+	} else {
+		launchInstruction = `launchRef: pass the exact task=${action.launchRef} value as the subagent task field; DSM resolves the canonical childPrompt, settings, cwd, and output path before execution`;
+	}
 	return [
 		`orchestrator: ${action.orchestratorInstruction}`,
 		`launch: ${launch}`,
@@ -1999,7 +2373,11 @@ function applyAutoRepairDecision(state: DeliveryState, pending: PendingIssue): b
 	return true;
 }
 
-function transitionAfterReport(state: DeliveryState, params: { phase: Phase; verdict?: Verdict; summary: string; artifact?: string; recommendedDecision?: Decision }) {
+function transitionAfterReport(state: DeliveryState, params: { phase: Phase; verdict?: Verdict; summary: string; artifact?: string; recommendedDecision?: Decision; subagentRunId?: string; stepUsage?: Array<{ stepId?: string; childIndex?: number; artifact?: string; subagentRunId?: string }> }) {
+	const reportedAttempt = isRunnablePhase(params.phase) ? phaseAttemptForStep(state, params.phase) : undefined;
+	const reportedSteps = reportedAttempt !== undefined
+		? state.steps.filter((step) => step.phase === params.phase && step.attempt === reportedAttempt && step.agent !== "aggregate")
+		: [];
 	addHistory(state, {
 		phase: params.phase,
 		event: "report",
@@ -2009,6 +2387,7 @@ function transitionAfterReport(state: DeliveryState, params: { phase: Phase; ver
 	});
 
 	if (params.phase === "IMPLEMENT") {
+		state.lastImplementRunId = normalizeRunId(reportedSteps[0]?.subagentRunId) ?? normalizeRunId(params.subagentRunId);
 		if (params.verdict === "FAIL") {
 			state.pendingIssue = {
 				// Preserve the issue that initiated a repair so a nested implementation
@@ -2025,9 +2404,11 @@ function transitionAfterReport(state: DeliveryState, params: { phase: Phase; ver
 		}
 		const repairedIssue = state.pendingIssue;
 		state.pendingIssue = undefined;
+		state.reviewCleanPassPending = false;
 		if (repairedIssue?.source === "verify") state.verifyRound += 1;
 		else if (repairedIssue?.source === "review" || repairedIssue?.source === "close") {
 			state.reviewRound += 1;
+			state.reviewAttempt = Math.max(state.reviewRound, (state.reviewAttempt ?? 1) + 1, completedPhaseReports(state, "REVIEW") + 1);
 			state.verifyRound += 1;
 		} else {
 			state.verifyRound = Math.max(1, state.verifyRound || 1);
@@ -2042,6 +2423,7 @@ function transitionAfterReport(state: DeliveryState, params: { phase: Phase; ver
 			state.pendingIssue = undefined;
 			state.phase = "REVIEW";
 			state.reviewRound = Math.max(1, state.reviewRound || 1);
+			state.reviewAttempt = Math.max(state.reviewRound, state.reviewAttempt ?? 1, completedPhaseReports(state, "REVIEW") + 1);
 			return;
 		}
 		const pending: PendingIssue = {
@@ -2060,12 +2442,54 @@ function transitionAfterReport(state: DeliveryState, params: { phase: Phase; ver
 
 	if (params.phase === "REVIEW") {
 		state.lastReviewVerdict = params.verdict;
+		const collectedReviewRunIds: Array<string | null> = [];
+		for (let index = 0; index < reportedSteps.length; index += 1) {
+			const step = reportedSteps[index]!;
+			const slot = typeof step.childIndex === "number" && step.childIndex >= 0 ? step.childIndex : index;
+			const runId = normalizeRunId(step.subagentRunId);
+			if (runId) collectedReviewRunIds[slot] = runId;
+		}
+		if (!collectedReviewRunIds.some(Boolean)) {
+			if (Array.isArray(params.stepUsage) && params.stepUsage.length > 0) {
+				for (const entry of params.stepUsage) {
+					const runId = normalizeRunId(entry.subagentRunId);
+					if (!runId) continue;
+					const idx = typeof entry.childIndex === "number" && entry.childIndex >= 0 ? Math.floor(entry.childIndex) : collectedReviewRunIds.length;
+					collectedReviewRunIds[idx] = runId;
+				}
+			} else {
+				const singleRunId = normalizeRunId(params.subagentRunId);
+				if (singleRunId) collectedReviewRunIds[0] = singleRunId;
+			}
+		}
+		const normalizedReviewRunIds = normalizeReviewRunIds(collectedReviewRunIds);
 		if (isPass(params.verdict)) {
+			const configuredReviewerCount = loadPhaseConfigs(state.cwd ?? process.cwd(), state.gitRoot, state.phaseLaunches).REVIEW.launches.length;
+			const wasVerifyFix = state.sessionStrategy === "reuse"
+				&& !state.reviewCleanPassPending
+				&& hasResumableReviewRunIds(state.lastReviewRunIds, configuredReviewerCount);
+			if (wasVerifyFix) {
+				state.reviewCleanPassPending = true;
+				state.reviewAttempt = Math.max((state.reviewAttempt ?? state.reviewRound) + 1, completedPhaseReports(state, "REVIEW") + 1);
+				state.pendingIssue = undefined;
+				state.phase = "REVIEW";
+				addHistory(state, {
+					phase: "REVIEW",
+					event: "clean_pass_review",
+					summary: "Resumed reviewer verified fixes; scheduling fresh clean-pass REVIEW before CLOSE",
+					artifact: params.artifact,
+				});
+				return;
+			}
+			state.reviewCleanPassPending = false;
+			state.lastReviewRunIds = undefined;
 			state.pendingIssue = undefined;
 			state.readyToClose = true;
 			state.phase = "CLOSE";
 			return;
 		}
+		state.reviewCleanPassPending = false;
+		state.lastReviewRunIds = normalizedReviewRunIds;
 		const pending: PendingIssue = {
 			source: "review",
 			phase: "REVIEW",
@@ -2164,6 +2588,8 @@ function applyDecision(state: DeliveryState, decision: Decision, rationale?: str
 			state.active = false;
 		} else if (pending.source === "verify") state.phase = "REVIEW";
 		else if (pending.source === "review") {
+			state.reviewCleanPassPending = false;
+			state.lastReviewRunIds = undefined;
 			state.readyToClose = true;
 			state.phase = "CLOSE";
 		} else state.phase = "RETRO";
@@ -2795,15 +3221,30 @@ export default function deliveryStateMachine(pi: ExtensionAPI, runCmuxCommand: C
 	function reconstruct(ctx: ExtensionContext) {
 		workflowLaunchPlan = undefined;
 		state = initialState();
+		let hasCustomEntry = false;
 		for (const entry of ctx.sessionManager.getBranch()) {
 			if (entry.type === "custom" && entry.customType === "delivery-state-machine") {
 				state = normalizeState(entry.data as Partial<DeliveryState>);
+				hasCustomEntry = true;
 			}
 			if (entry.type === "message" && entry.message.role === "toolResult") {
 				const toolName = entry.message.toolName;
 				if (toolName?.startsWith("delivery_")) {
 					const details = entry.message.details as { state?: Partial<DeliveryState> } | undefined;
-					if (details?.state) state = normalizeState(details.state);
+					if (details?.state) {
+						const raw = details.state;
+						const isSlimSnapshot = !("history" in raw) && !("steps" in raw);
+						state = hasCustomEntry && isSlimSnapshot
+							? normalizeState({
+								...state,
+								lastImplementRunId: undefined,
+								lastReviewRunIds: undefined,
+								reviewCleanPassPending: undefined,
+								pendingIssue: undefined,
+								...raw,
+							})
+							: normalizeState(raw);
+					}
 				}
 			}
 		}
@@ -2912,6 +3353,10 @@ export default function deliveryStateMachine(pi: ExtensionAPI, runCmuxCommand: C
 			const deliveryConfig = loadDeliveryConfig(ctx, projectRoot);
 			state.maxPhaseRounds = resolveMaxPhaseRounds(deliveryConfig, params.maxRepairRounds, params.maxRounds);
 			state.maxRepairRounds = state.maxPhaseRounds.VERIFY;
+			const requestedSessionStrategy = (params as { sessionStrategy?: unknown }).sessionStrategy;
+			state.sessionStrategy = requestedSessionStrategy === "reuse" || requestedSessionStrategy === "fresh"
+				? requestedSessionStrategy
+				: deliveryConfig.sessionStrategy ?? "fresh";
 			const phaseConfigBundle = loadPhaseConfigBundle();
 			state.phaseLaunches = phaseConfigBundle.launches;
 			state.launchProfile = phaseConfigBundle.profileResolution;
@@ -2921,6 +3366,7 @@ export default function deliveryStateMachine(pi: ExtensionAPI, runCmuxCommand: C
 			state.phase = "IMPLEMENT";
 			state.verifyRound = 1;
 			state.reviewRound = 1;
+			state.reviewAttempt = 1;
 			addHistory(state, { phase: "IMPLEMENT", event: "start", summary: truncate(task) });
 			const action = nextAction(state);
 			recordPlannedSteps(state, ctx, action);

@@ -737,6 +737,35 @@ await runTest("report detail shows usage totals at the top and token-only phase 
 	}
 });
 
+await runTest("report detail omits deterministic auto-retro steps from usage-unavailable warnings", async () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "report-viewer-auto-retro-"));
+	try {
+		const usageDelta = { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 120, cost: 0.01, assistantMessages: 1, sessionFiles: 1 };
+		writeJsonReport(projectRunDir(root), "adaptive auto-retro task", {
+			steps: [
+				{ id: "IMPLEMENT-1", phase: "IMPLEMENT", attempt: 1, agent: "worker", status: "reported", verdict: "PASS", artifact: "01-implementation.md", summary: "implemented", startedAt: 1, usageDelta },
+				{ id: "RETRO-1-0", phase: "RETRO", attempt: 1, agent: "auto", model: "deterministic", status: "reported", verdict: "DONE", artifact: "05-retro.md", summary: "adaptive auto-retro", startedAt: 2 },
+			],
+			usage: {
+				sinceDeliveryStart: usageDelta,
+				deliveryTotal: usageDelta,
+				phaseStepsTotal: usageDelta,
+				attribution: "exact",
+			},
+		});
+		const config = configFor([root]);
+		const [summary] = scanReports(config);
+		await withServer(config, async (baseUrl) => {
+			const detail = await fetch(`${baseUrl}/reports/${encodeURIComponent(summary.viewerReportId)}`);
+			assert.equal(detail.status, 200);
+			const html = await detail.text();
+			assert.doesNotMatch(html, /Usage unavailable for recorded steps/);
+		});
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
 await runTest("report detail shows aggregate and individual parallel reviewer artifacts", async () => {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "report-viewer-parallel-review-"));
 	try {

@@ -3922,6 +3922,46 @@ await runTest("adaptive RETRO auto-records lightweight retro on clean first-pass
 	await withRepair.tool("delivery_report", { phase: "REVIEW", verdict: "PASS", summary: "reviewed" });
 	const repairClosed = await withRepair.tool("delivery_report", { phase: "CLOSE", verdict: "DONE", summary: "closed" });
 	assert.equal(repairClosed.details.state.phase, "RETRO");
+
+	// accept_risk triggers full RETRO under adaptive mode.
+	const withRisk = createHarness();
+	await withRisk.tool("delivery_start", { task: "accepted risk triggers full retro" });
+	await withRisk.tool("delivery_report", { phase: "IMPLEMENT", verdict: "PASS", summary: "impl 1" });
+	await withRisk.tool("delivery_report", { phase: "VERIFY", verdict: "FAIL", summary: "flaky external check" });
+	await withRisk.tool("delivery_decide", { decision: "accept_risk", rationale: "external check verified manually" });
+	const riskReview = await withRisk.tool("delivery_next");
+	for (const launch of riskReview.details.next.parallel) writeReviewArtifact(launch.artifact, "PASS", "reviewed");
+	await withRisk.tool("delivery_report", { phase: "REVIEW", verdict: "PASS", summary: "reviewed" });
+	const riskClosed = await withRisk.tool("delivery_report", { phase: "CLOSE", verdict: "DONE", summary: "closed" });
+	assert.equal(riskClosed.details.state.phase, "RETRO");
+
+	// CLOSE failure -> repair -> CLOSE pass triggers full RETRO under adaptive mode.
+	const withCloseRepair = createHarness();
+	await advanceHarnessToPhase(withCloseRepair, "CLOSE", { retroMode: "adaptive" });
+	await withCloseRepair.tool("delivery_report", { phase: "CLOSE", verdict: "FAIL", summary: "local CI failed" });
+	await withCloseRepair.tool("delivery_decide", { decision: "repair", rationale: "fix CI failure" });
+	await withCloseRepair.tool("delivery_report", { phase: "IMPLEMENT", verdict: "PASS", summary: "fixed CI" });
+	await withCloseRepair.tool("delivery_report", { phase: "VERIFY", verdict: "PASS", summary: "verified" });
+	const closeRepairReview = await withCloseRepair.tool("delivery_next");
+	for (const launch of closeRepairReview.details.next.parallel) writeReviewArtifact(launch.artifact, "PASS", "reviewed");
+	await withCloseRepair.tool("delivery_report", { phase: "REVIEW", verdict: "PASS", summary: "reviewed" });
+	const closeRepairClosed = await withCloseRepair.tool("delivery_report", { phase: "CLOSE", verdict: "DONE", summary: "closed" });
+	assert.equal(closeRepairClosed.details.state.phase, "RETRO");
+
+	// Slim toolResult reconstruction preserves retroMode='always'.
+	const retroModeHarness = createHarness();
+	await retroModeHarness.tool("delivery_start", { task: "reconstruct retroMode", retroMode: "always" });
+	const afterImpl = await retroModeHarness.tool("delivery_report", { phase: "IMPLEMENT", verdict: "PASS", summary: "implemented" });
+	assert.equal(afterImpl.details.state.retroMode, "always");
+	const reconstructed = createHarness({
+		branchEntries: [
+			...retroModeHarness.appendedEntries,
+			{ type: "message", message: { role: "toolResult", toolName: "delivery_report", details: { state: afterImpl.details.state } } },
+		],
+	});
+	await reconstructed.emit("session_start");
+	const reconstructedStatus = await reconstructed.tool("delivery_status");
+	assert.equal(reconstructedStatus.details.state.retroMode, "always");
 });
 
 for (const dir of temporaryRepoRoots) fs.rmSync(dir, { recursive: true, force: true });

@@ -6,7 +6,7 @@ import { deriveMarkdownReportPath, parsePositiveNumber } from "../cli.ts";
 import { extractFindingPatterns, martianPrToEvalTask } from "../import-martian.ts";
 import { judgeRunPair, parseJudgeJson, resolvePositionSwappedWinner } from "../judge.ts";
 import { formatCompareReport, formatRunReport } from "../report.ts";
-import { buildPhaseLaunches, DSM_EXT_DIR, emptyUsage, parsePiJsonl, renderE2ePrompt, summarizeTrials } from "../runner.ts";
+import { buildPhaseLaunches, buildPiArgs, DSM_EXT_DIR, emptyUsage, parsePiJsonl, renderE2ePrompt, summarizeTrials } from "../runner.ts";
 import { extractVerdict, mergeReviewVerdicts, scoreTrial } from "../scorers.ts";
 import { EVAL_TASKS, getTaskById, selectTasks } from "../tasks.ts";
 import type { EvalRunArtifact, LaunchExecution, RunConfig, TrialResult } from "../types.ts";
@@ -109,9 +109,10 @@ await test("extractVerdict and mergeReviewVerdicts follow DSM semantics and igno
 	assert.equal(extractVerdict("**RESULT:** FAIL\n", "VERIFY"), "FAIL");
 	assert.equal(extractVerdict("`RESULT: PASS_WITH_NON_BLOCKING_NOTES`\n", "REVIEW"), "PASS");
 	assert.equal(extractVerdict("Verdict: **PASS**", "VERIFY"), "PASS");
-	// Template echoes and fenced code blocks must NOT match
+	// Template echoes, fenced code blocks, and invalid phase verdicts must NOT match
 	assert.equal(extractVerdict("Contract says:\n```md\nRESULT: PASS\n```\nRESULT: PASS|FAIL\nActual:\nRESULT: FAIL\n", "VERIFY"), "FAIL");
 	assert.equal(extractVerdict("RESULT: PASS|FAIL\n", "VERIFY"), undefined);
+	assert.equal(extractVerdict("RESULT: PASS_WITH_NON_BLOCKING_NOTES\n", "VERIFY"), undefined);
 	// Conservative parallel merge (order-independent)
 	assert.equal(mergeReviewVerdicts(["PASS", "FAIL"]), "FAIL");
 	assert.equal(mergeReviewVerdicts(["PASS", "PASS"]), "PASS");
@@ -392,6 +393,16 @@ await test("CLI helpers validate numeric flags and avoid overwriting non-.json o
 		parseJudgeJson('Note {ignored} -> {"winner":"A","reason":"Better structure"} tail {x}'),
 		{ winner: "A", reason: "Better structure" },
 	);
+});
+
+await test("buildPiArgs never emits `--` separator and guards leading `-`/`@` prompts", () => {
+	const normal = buildPiArgs({ model: "openrouter/test", prompt: "hello" });
+	assert.equal(normal.includes("--"), false);
+	assert.equal(normal[normal.length - 1], "hello");
+
+	const dashPrompt = buildPiArgs({ model: "openrouter/test", prompt: "--not-a-flag" });
+	assert.equal(dashPrompt.includes("--"), false);
+	assert.equal(dashPrompt[dashPrompt.length - 1], "\n--not-a-flag");
 });
 
 console.log("All eval-harness tests passed.");

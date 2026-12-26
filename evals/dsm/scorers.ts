@@ -27,8 +27,8 @@ export function extractVerdict(text: string, phase: "VERIFY" | "REVIEW"): string
 		? ["PASS", "FAIL", "INCONCLUSIVE"]
 		: ["PASS_WITH_NON_BLOCKING_NOTES", "PASS", "FAIL", "APPROVE", "REQUEST_CHANGES"];
 	const pattern = valid.join("|");
-	// End anchor: must be followed by whitespace, end-of-line, closing markdown, or sentence punctuation — never `|`
-	const endBoundary = `(?=[\\s*_\`.,;)]|$)`;
+	// End anchor: must not be followed by identifier chars or `|` (prevents matching `PASS|FAIL` or `PASS_WITH_...` in VERIFY)
+	const endBoundary = `(?![a-zA-Z0-9_|])`;
 
 	// 1. Canonical DSM `RESULT: <verdict>` (supports `RESULT: FAIL`, `**RESULT:** FAIL`, `` `RESULT: FAIL` ``)
 	const resultMatch = new RegExp(

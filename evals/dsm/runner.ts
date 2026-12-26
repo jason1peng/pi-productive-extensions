@@ -147,27 +147,14 @@ function resolvePiBin(): string {
 	return "pi";
 }
 
-export async function runPiCommand(options: {
-	cwd: string;
-	agentDir: string;
-	binDir?: string;
-	extraEnv?: Record<string, string>;
+export function buildPiArgs(options: {
 	model: string;
 	thinking?: ThinkingLevel;
 	prompt: string;
 	appendSystemPrompt?: string;
 	extensions?: string[];
 	noTools?: boolean;
-	timeoutMs: number;
-}): Promise<{
-	exitCode: number;
-	timedOut: boolean;
-	durationMs: number;
-	stdout: string;
-	stderr: string;
-	parsed: ParsedPiJsonl;
-}> {
-	const piBin = resolvePiBin();
+}): string[] {
 	const args: string[] = [
 		"--mode", "json",
 		"-p",
@@ -192,7 +179,34 @@ export async function runPiCommand(options: {
 	for (const ext of options.extensions ?? []) {
 		args.push("-e", ext);
 	}
-	args.push("--", options.prompt);
+	// Pi's CLI parser does not treat `--` as end-of-options; prefix leading `-`/`@` with a newline
+	const safePrompt = /^[-@]/.test(options.prompt) ? `\n${options.prompt}` : options.prompt;
+	args.push(safePrompt);
+	return args;
+}
+
+export async function runPiCommand(options: {
+	cwd: string;
+	agentDir: string;
+	binDir?: string;
+	extraEnv?: Record<string, string>;
+	model: string;
+	thinking?: ThinkingLevel;
+	prompt: string;
+	appendSystemPrompt?: string;
+	extensions?: string[];
+	noTools?: boolean;
+	timeoutMs: number;
+}): Promise<{
+	exitCode: number;
+	timedOut: boolean;
+	durationMs: number;
+	stdout: string;
+	stderr: string;
+	parsed: ParsedPiJsonl;
+}> {
+	const piBin = resolvePiBin();
+	const args = buildPiArgs(options);
 
 	// Strip host PI_DELIVERY_* variables so host profile/artifact settings never leak into evals
 	const env: Record<string, string | undefined> = {};

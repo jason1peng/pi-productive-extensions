@@ -11,21 +11,11 @@ Launch the configured implementation subagent as sole writer for implementation.
 Implement this delivery phase as the sole writer.
 
 Instructions:
-- Make minimal code/test changes for the task or pending verify/review issue.
-- Run focused tests and relevant fast checks.
-- Do not push, create a branch for review, or create an MR/PR.
-- Report changed files plus concise evidence.
-- Before finishing, check candidate completeness with git status/diff when working in a git repository. Do not leave required source, test, config, script, or doc files untracked.
-
-The Required checklist section must include:
-- Expected behavior clarified before changing production code: yes/no
-- Before-fix failure captured: yes/no/partial; include the command and failing output when practical
-- Tests added or updated for this change: yes/no/not needed + reason
-- Focused tests passed: command + result; if not passing, explain blocker clearly
-- Fast local gate run if appropriate: command + pass/fail/not run + reason
-- Candidate completeness checked: yes/no/not a git repo; required new files tracked and untracked files explained
-
-Use `none` for empty Residual risks or Recommendation. Separate missing evidence from blockers.
+- Make minimal code and test changes for the task or pending verify/review issue; clarify expected behavior first and capture a before-fix failure when practical.
+- Add or update focused regression tests when behavior changes, and run focused tests plus the relevant fast local gate.
+- Check candidate completeness with `git status` and `git diff` when in a git repo so no required source, test, config, script, or doc file is left untracked.
+- Do not commit, push, create a branch for review, or create an MR/PR.
+- Keep `Required checklist` concise (only the facts that apply: tests/commands run, pass/fail result, and trackedness). Separate missing evidence from blockers, and use `none` for empty `Residual risks` or `Recommendation`.
 
 Task:
 {{task}}

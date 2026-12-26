@@ -299,7 +299,7 @@ else
 Run one complete representative delivery using the delivery-state-machine tools and the configured ${PROFILE} profile. The task is: "Verify the committed README accurately identifies this as an isolated DSM host smoke; no source change is expected."
 
 Use this exact bounded loop:
-1. Call delivery_start once with every maxRounds value set to 1.
+1. Call delivery_start once with every maxRounds value set to 1 and retroMode set to "always".
 2. Call delivery_next once for the current phase.
 3. Call the subagent tool for the current phase. For a single launch, pass the exact details.next.launchRef as the task field. For parallel launches, make one call with workflow="dsm.delivery-launches", args.launchRefs containing every exact details.next.parallel[].launchRef once, and async=true. Do not copy or reconstruct childPrompt or launch settings; DSM resolves the canonical children before execution. Do not collapse parallel launches, investigate alternatives, or retry a launch.
 4. Wait for the workflow completion notification, read every resulting artifact, then call delivery_report with its phase and aggregate verdict.
@@ -505,9 +505,9 @@ for transcript in sessions_root.rglob("*.jsonl"):
                     plan = next((candidate for candidate in planned if candidate.get("launchRef") == launch_ref), None)
                     if plan is None:
                         raise SystemExit(f"named DSM workflow launch has no delivery_next plan: {launch_ref}")
-                    launch = {key: plan[key] for key in ("agent", "model", "thinking", "context", "output") if key in plan}
+                    launch = {key: plan[key] for key in ("agent", "model", "thinking", "context", "focus", "output") if key in plan}
                     launch.update({"cwd": os.environ["DSM_SMOKE_PROJECT_DIR"], "_launchRef": launch_ref})
-                    requested.append({key: launch[key] for key in ("agent", "model", "thinking", "context", "cwd", "output", "_launchRef") if key in launch})
+                    requested.append({key: launch[key] for key in ("agent", "model", "thinking", "context", "focus", "cwd", "output", "_launchRef") if key in launch})
                 continue
             # Single direct launch arguments carry their launch reference as task.
             entries = [args]
@@ -536,7 +536,7 @@ for transcript in sessions_root.rglob("*.jsonl"):
                     # The DSM tool_call hook resolves this short reference to the
                     # canonical launch before execution. Record the resolved fields
                     # rather than requiring the LLM to duplicate the long prompt.
-                    for key in ("agent", "model", "thinking", "context", "output"):
+                    for key in ("agent", "model", "thinking", "context", "focus", "output"):
                         if key in plan:
                             launch[key] = plan[key]
                     launch["cwd"] = os.environ["DSM_SMOKE_PROJECT_DIR"]
@@ -558,7 +558,7 @@ for transcript in sessions_root.rglob("*.jsonl"):
                     if isinstance(child_prompt, str):
                         launch["_plannedPromptSha256"] = hashlib.sha256(child_prompt.encode()).hexdigest()
                 launch["_promptForwarded"] = True
-                requested.append({key: launch[key] for key in ("agent", "model", "thinking", "context", "cwd", "output", "_launchRef", "_taskSha256", "_plannedPromptSha256", "_resolvedPromptSha256", "_promptForwarded") if key in launch})
+                requested.append({key: launch[key] for key in ("agent", "model", "thinking", "context", "focus", "cwd", "output", "_launchRef", "_taskSha256", "_plannedPromptSha256", "_resolvedPromptSha256", "_promptForwarded") if key in launch})
 
 if len(requested) != len(expected):
     raise SystemExit(f"expected {len(expected)} {expectations['profile']} launches, found {len(requested)}")

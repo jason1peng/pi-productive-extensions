@@ -24,6 +24,7 @@ export interface LaunchConfig {
 	model?: string;
 	thinking?: ThinkingLevel;
 	context?: "fresh" | "fork";
+	focus?: string;
 }
 
 export interface ProfileResolution {
@@ -66,7 +67,7 @@ const PHASE_FILES: Record<RunnablePhase, string> = {
 const PHASE_LAUNCHES_FILE = "phase-launches.json";
 const ACTIVE_PROFILE_FILE = "active-profile.json";
 const PROMPT_FRONTMATTER_KEYS = new Set(["phase"]);
-const LAUNCH_KEYS = new Set(["agent", "model", "thinking", "context"]);
+const LAUNCH_KEYS = new Set(["agent", "model", "thinking", "context", "focus"]);
 const PROFILE_KEYS = new Set(["defaultProfile", "profiles"]);
 const VALID_THINKING = new Set<string>(THINKING_LEVELS);
 const VALID_CONTEXT = new Set(["fresh", "fork"]);
@@ -162,7 +163,7 @@ function validateLaunchConfig(config: unknown, filename: string, label: string):
 	if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error(`Launch config ${filename} has invalid ${label}; expected object.`);
 	const raw = config as Record<string, unknown>;
 	for (const key of Object.keys(raw)) {
-		if (!LAUNCH_KEYS.has(key)) throw new Error(`Launch config ${filename} has invalid ${label}.${key}; expected one of agent, model, thinking, context.`);
+		if (!LAUNCH_KEYS.has(key)) throw new Error(`Launch config ${filename} has invalid ${label}.${key}; expected one of agent, model, thinking, context, focus.`);
 	}
 	if (typeof raw.agent !== "string" || !raw.agent.trim()) throw new Error(`Launch config ${filename} has ${label} without required agent.`);
 	const launch: LaunchConfig = { agent: raw.agent.trim() };
@@ -177,6 +178,10 @@ function validateLaunchConfig(config: unknown, filename: string, label: string):
 	if (raw.context !== undefined) {
 		if (typeof raw.context !== "string" || !VALID_CONTEXT.has(raw.context)) throw new Error(`Launch config ${filename} has invalid ${label}.context=${String(raw.context)}.`);
 		launch.context = raw.context as LaunchConfig["context"];
+	}
+	if (raw.focus !== undefined) {
+		if (typeof raw.focus !== "string" || !raw.focus.trim()) throw new Error(`Launch config ${filename} has invalid ${label}.focus.`);
+		launch.focus = raw.focus.trim();
 	}
 	return launch;
 }

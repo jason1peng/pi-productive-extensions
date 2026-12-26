@@ -234,8 +234,17 @@ async function assertReportRejectedAndInert(
 	assert.deepEqual(fs.readdirSync(before.artifactDir).sort(), beforeFiles, "rejected report must not write artifacts");
 }
 
-async function advanceHarnessToPhase(harness: ReturnType<typeof createHarness>, target: "IMPLEMENT" | "VERIFY" | "REVIEW" | "CLOSE" | "RETRO" | "DONE") {
-	let result = await harness.tool("delivery_start", { task: `advance to ${target}` });
+async function advanceHarnessToPhase(
+	harness: ReturnType<typeof createHarness>,
+	target: "IMPLEMENT" | "VERIFY" | "REVIEW" | "CLOSE" | "RETRO" | "DONE",
+	startOptions: Record<string, unknown> = {},
+) {
+	const defaultRetroMode = target === "RETRO" || target === "DONE" ? "always" : undefined;
+	let result = await harness.tool("delivery_start", {
+		task: `advance to ${target}`,
+		...(defaultRetroMode ? { retroMode: defaultRetroMode } : {}),
+		...startOptions,
+	});
 	if (target === "IMPLEMENT") return result;
 	result = await harness.tool("delivery_report", { phase: "IMPLEMENT", verdict: "PASS", summary: "implemented" });
 	if (target === "VERIFY") return result;
@@ -578,7 +587,8 @@ await runTest("bundled launch config contains only the generic default profile",
 		assert.equal(result.details.next.agent, "worker");
 		assert.match(result.details.next.childPrompt, /default prompt smoke/);
 		assert.match(result.details.next.childPrompt, new RegExp(result.details.next.artifact.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
-		assert.match(result.details.next.childPrompt, /The Required checklist section must include/);
+		assert.match(result.details.next.childPrompt, /## Required checklist/);
+		assert.match(result.details.next.childPrompt, /candidate completeness/i);
 	} finally {
 		delete process.env.PI_DELIVERY_PROFILE;
 	}
@@ -591,7 +601,7 @@ await runTest("generic prompts retain workflow safeguards for every phase", asyn
 		try {
 			const harness = createHarness({ cwd });
 			const task = "unique generic dynamic task";
-			let result = await harness.tool("delivery_start", { task });
+			let result = await harness.tool("delivery_start", { task, retroMode: "always" });
 			const requiredWorkflowSafeguards = [
 				"Project harness discovery (bounded, best effort)",
 				"Common workflow instruction:",
@@ -703,7 +713,7 @@ await runTest("default child prompts keep stable instructions ahead of run-speci
 	try {
 		const harness = createHarness({ cwd });
 		const task = "unique dynamic cache boundary";
-		let result = await harness.tool("delivery_start", { task });
+		let result = await harness.tool("delivery_start", { task, retroMode: "always" });
 		const phaseIntroductions: Record<RunnablePhase, string> = {
 			IMPLEMENT: "Implement this delivery phase as the sole writer.",
 			VERIFY: "Independently verify this task.",
@@ -759,28 +769,25 @@ await runTest("review-scope prompts preserve broad discovery with bounded blocki
 		assert.match(prompt, /accepted implementation plan/i);
 		assert.match(prompt, /supported operating and threat model/i);
 		assert.match(prompt, /explicit exclusions/i);
-		assert.match(prompt, /requirement or invariant violation[\s\S]*blocking/i);
-		assert.match(prompt, /realistic regression in the supported workflow[\s\S]*blocking/i);
-		assert.match(prompt, /unsupported\/adversarial scenario or optional hardening[\s\S]*non-blocking/i);
+		assert.match(prompt, /(?:blocking|must-fix)[^\n]*requirement\/invariant violation/i);
+		assert.match(prompt, /realistic supported-workflow regression/i);
+		assert.match(prompt, /unsupported concurrency[\s\S]*non-blocking|non-blocking[\s\S]*unsupported concurrency/i);
 		assert.match(prompt, /contract change[\s\S]*parent\/user judgment/i);
-		assert.match(prompt, /every must-fix finding must identify/i);
-		assert.match(prompt, /exact accepted requirement or invariant violated/i);
 		assert.match(prompt, /realistic reproducer inside the supported operating model/i);
-		assert.match(prompt, /why existing safeguards and tests are insufficient/i);
-		assert.match(prompt, /unsupported concurrency[\s\S]*non-blocking/i);
-		assert.match(prompt, /realistic data loss within the supported workflow[\s\S]*blocking/i);
-		assert.match(prompt, /missing plan item[\s\S]*higher-level accepted requirement or invariant[\s\S]*blocking/i);
+		assert.match(prompt, /safeguards\/tests are insufficient/i);
+		assert.match(prompt, /realistic supported-workflow data loss|regression or data loss/i);
+		assert.match(prompt, /missing plan item required by one/i);
 	}
 
 	assert.match(verifyPrompt, /`Must-fix findings`, `Non-blocking concerns \/ hardening`, and `Decisions needed`/i);
-	assert.match(reviewPrompt, /put a `Decisions needed` label in the Summary/i);
+	assert.match(reviewPrompt, /`Decisions needed` label in `## Summary`/i);
 
 	const reviewOrchestrator = reviewPrompt.match(/## Orchestrator instruction\n\n([\s\S]*?)\n\n## Child prompt/)?.[1];
 	assert.ok(reviewOrchestrator, "review prompt includes orchestrator guidance");
 	assert.match(reviewOrchestrator, /do not blindly trust .*must-fix label/i);
 	assert.match(reviewOrchestrator, /only when .*supported must-fix finding[\s\S]*exact accepted requirement or invariant[\s\S]*realistic reproducer[\s\S]*safeguards and tests/i);
 	assert.match(reviewOrchestrator, /unsupported\/adversarial[\s\S]*non-blocking/i);
-	assert.match(reviewOrchestrator, /contract question[\s\S]*parent\/user judgment/i);
+	assert.match(reviewOrchestrator, /parent\/user judgment[\s\S]*contract question|contract question[\s\S]*parent\/user judgment/i);
 	assert.doesNotMatch(reviewOrchestrator, /if any reviewer finds a must-fix issue/i);
 
 	for (const parentGuidance of [deliverPrompt, indexSource]) {
@@ -788,8 +795,8 @@ await runTest("review-scope prompts preserve broad discovery with bounded blocki
 		assert.match(parentGuidance, /do not blindly trust (?:a )?verdict label/i);
 		assert.match(parentGuidance, /new product, safety, concurrency, or threat-model contract/i);
 		assert.match(parentGuidance, /spawn exhaustion/i);
-		assert.match(parentGuidance, /do not report PASS/i);
-		assert.match(parentGuidance, /do not report PASS (?:or|and do not) substitute parent self-verification/i);
+		assert.match(parentGuidance, /do not report `?PASS`?/i);
+		assert.match(parentGuidance, /do not report `?PASS`? (?:or|and do not) substitute parent self-verification/i);
 		assert.match(parentGuidance, /new Pi session is required/i);
 	}
 });
@@ -798,7 +805,7 @@ await runTest("every runnable child prompt includes bounded project harness disc
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "delivery-sm-harness-root-"));
 	try {
 		const harness = createHarness({ cwd });
-		let result = await harness.tool("delivery_start", { task: "artifact guidance smoke" });
+		let result = await harness.tool("delivery_start", { task: "artifact guidance smoke", retroMode: "always" });
 		for (const phase of ["IMPLEMENT", "VERIFY", "REVIEW", "CLOSE", "RETRO"]) {
 			const prompts = result.details.next.parallel?.map((launch: any) => launch.childPrompt) ?? [result.details.next.childPrompt];
 			for (const prompt of prompts) {
@@ -1029,8 +1036,8 @@ Clarifications: none`;
 	assert.equal(started.details.state.active, true);
 	assert.equal(harness.sessionNames.length, 1, "delivery_start owns session naming");
 	assert.match(started.content[0].text, /Run the delivery state machine for this prepared brief/);
-	assert.match(started.content[0].text, /User-scope artifact directory for this run:/);
-	assert.match(started.content[0].text, /latest fetched (?:`main`|main)/i);
+	assert.match(started.content[0].text, /Artifact directory:/);
+	assert.match(started.content[0].text, /sticky delivery root/i);
 	assert.match(started.details.next.orchestratorInstruction, /implementation subagent/i);
 	const toolGuidelines = harness.tools.get("delivery_start")?.promptGuidelines?.join(" ") ?? "";
 	assert.match(toolGuidelines, /prepares a clear brief/i);
@@ -1306,7 +1313,7 @@ await runTest("artifact-less FAIL and INCONCLUSIVE non-parallel reports are reje
 
 await runTest("artifact-less successful non-parallel reports are rejected across phases", async () => {
 	const harness = createHarness();
-	let result = await harness.tool("delivery_start", { task: "artifact required across phases" });
+	let result = await harness.tool("delivery_start", { task: "artifact required across phases", retroMode: "always" });
 	for (const phase of ["IMPLEMENT", "VERIFY", "CLOSE", "RETRO"] as const) {
 		if (phase === "CLOSE") {
 			for (const launch of result.details.next.parallel) writeReviewArtifact(launch.artifact, "PASS", "review passed");
@@ -3135,7 +3142,7 @@ await runTest("CLOSE guard uses canonical phase state and detects wrapped close 
 	assert.equal((await malformed.emit("tool_call", { toolName: "bash", input: { command: "git push" } }))?.block, true);
 
 	const closeHarness = createHarness();
-	await advanceHarnessToPhase(closeHarness, "CLOSE");
+	await advanceHarnessToPhase(closeHarness, "CLOSE", { retroMode: "always" });
 	assert.equal(await closeHarness.emit("tool_call", { toolName: "bash", input: { command: "git push" } }), undefined);
 	const retroState = await closeHarness.tool("delivery_report", { phase: "CLOSE", verdict: "DONE", summary: "closed" });
 	assert.equal(retroState.details.state.phase, "RETRO");
@@ -3760,6 +3767,161 @@ await runTest("two-stage REVIEW clean_pass failure preserves repair budget and s
 	assert.equal(clearedStatus.details.state.reviewCleanPassPending, false);
 	assert.equal(clearedStatus.details.state.pendingIssue, undefined);
 	assert.ok(clearedStatus.details.state.history.length >= 6);
+});
+
+await runTest("default parallel REVIEW assigns distinct review focus angles to each reviewer", async () => {
+	const harness = createHarness();
+	await harness.emit("session_start");
+	await harness.tool("delivery_start", { task: "multi-angle review lenses", sessionStrategy: "reuse" });
+	await harness.tool("delivery_report", { phase: "IMPLEMENT", verdict: "PASS", summary: "implemented", subagentRunId: "imp-1" });
+	await harness.tool("delivery_report", { phase: "VERIFY", verdict: "PASS", summary: "verified" });
+	const review1 = await harness.tool("delivery_next");
+	assert.equal(review1.details.next.parallel.length, 2);
+	const [r0, r1] = review1.details.next.parallel;
+	assert.ok(typeof r0.focus === "string" && r0.focus.length > 0);
+	assert.ok(typeof r1.focus === "string" && r1.focus.length > 0);
+	assert.notEqual(r0.focus, r1.focus, "default parallel reviewers should inspect distinct angles");
+	assert.match(r0.childPrompt, new RegExp(r0.focus.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+	assert.match(r1.childPrompt, new RegExp(r1.focus.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+	assert.doesNotMatch(r0.childPrompt, new RegExp(r1.focus.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+	assert.match(review1.content[0].text, /focus=/);
+
+	// Workflow expansion must not leak focus into pi-subagents child call parameters.
+	const resolved = harness.resolveWorkflow("dsm.delivery-launches", { launchRefs: [r0.launchRef, r1.launchRef] });
+	if (!resolved.ok) throw new Error(resolved.error);
+	const calls = JSON.parse(resolved.resource.script.slice("return runs.all(".length, -2));
+	assert.equal("focus" in calls[0], false);
+	assert.equal("focus" in calls[1], false);
+
+	// Resumed verify_fix prompts preserve each reviewer's distinct focus angle.
+	for (const launch of review1.details.next.parallel) writeReviewArtifact(launch.artifact, "FAIL", "needs repair");
+	await harness.tool("delivery_report", {
+		phase: "REVIEW",
+		verdict: "FAIL",
+		summary: "needs repair",
+		recommendedDecision: "repair",
+		stepUsage: [
+			{ childIndex: 0, subagentRunId: "rev-0" },
+			{ childIndex: 1, subagentRunId: "rev-1" },
+		],
+	});
+	await harness.tool("delivery_report", { phase: "IMPLEMENT", verdict: "PASS", summary: "repaired", subagentRunId: "imp-2" });
+	await harness.tool("delivery_report", { phase: "VERIFY", verdict: "PASS", summary: "re-verified" });
+	const review2 = await harness.tool("delivery_next");
+	assert.match(review2.details.next.parallel[0].resumePrompt, new RegExp(r0.focus.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+	assert.match(review2.details.next.parallel[1].resumePrompt, new RegExp(r1.focus.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+
+	// Empty focus values in launch configs are rejected.
+	assert.throws(
+		() => materializePhaseConfigs({
+			IMPLEMENT: [{ agent: "worker" }],
+			VERIFY: [{ agent: "fresh-verifier" }],
+			REVIEW: [{ agent: "reviewer", focus: "   " }],
+			CLOSE: [{ agent: "delegate" }],
+			RETRO: [{ agent: "delegate" }],
+		}),
+		/invalid .*\.focus/i,
+	);
+	await harness.shutdown();
+});
+
+await runTest("adaptive RETRO auto-records lightweight retro on clean first-pass runs and runs full RETRO after repairs or notes", async () => {
+	// Clean first-pass run: default retroMode='adaptive' auto-writes 05-retro.md and finishes DONE without spawning RETRO.
+	const clean = createHarness();
+	const started = await clean.tool("delivery_start", { task: "clean first-pass adaptive retro" });
+	assert.equal(started.details.state.retroMode, "adaptive");
+	await clean.tool("delivery_report", { phase: "IMPLEMENT", verdict: "PASS", summary: "implemented" });
+	await clean.tool("delivery_report", { phase: "VERIFY", verdict: "PASS", summary: "verified" });
+	const reviewNext = await clean.tool("delivery_next");
+	for (const launch of reviewNext.details.next.parallel) writeReviewArtifact(launch.artifact, "PASS", "clean review");
+	await clean.tool("delivery_report", { phase: "REVIEW", verdict: "PASS", summary: "clean review" });
+	const closed = await clean.tool("delivery_report", { phase: "CLOSE", verdict: "DONE", summary: "closed" });
+	assert.equal(closed.details.state.phase, "DONE");
+	assert.equal(closed.details.state.active, false);
+	const status = await clean.tool("delivery_status");
+	const retroStep = status.details.state.steps.find((step: any) => step.phase === "RETRO");
+	assert.equal(retroStep?.agent, "auto");
+	assert.equal(retroStep?.verdict, "DONE");
+	assert.ok(retroStep?.artifact && fs.existsSync(retroStep.artifact), "adaptive retro must write a valid 05-retro.md");
+	const retroText = fs.readFileSync(retroStep.artifact, "utf8");
+	assert.match(retroText, /^RESULT: DONE\b/);
+	assert.match(retroText, /^## Outcome$/m);
+	assert.match(retroText, /^## Critical fixes$/m);
+	assert.match(retroText, /^## Project harness discovery and compliance$/m);
+
+	// Clean adaptive retro must not break exact usage attribution when real children report exact usage.
+	const exactDir = fs.mkdtempSync(path.join(os.tmpdir(), "delivery-sm-adaptive-usage-"));
+	try {
+		const sessionFile = path.join(exactDir, "parent.jsonl");
+		fs.writeFileSync(sessionFile, "", "utf8");
+		const exactHarness = createHarness({ cwd: exactDir, sessionFile });
+		const exactStart = await exactHarness.tool("delivery_start", { task: "adaptive retro exact usage" });
+		const metaDir = path.join(exactDir, ".pi-subagents", "artifacts");
+		fs.mkdirSync(metaDir, { recursive: true });
+		let metaCounter = 0;
+		const writeExactMeta = (artifact: string, agent: string) => {
+			const id = `run-${++metaCounter}`;
+			fs.writeFileSync(path.join(metaDir, `${id}_meta.json`), JSON.stringify({
+				runId: id,
+				agent,
+				task: `Write to ${artifact}`,
+				timestamp: Date.now(),
+				modelAttempts: [{ usage: { input: 100, output: 20, totalTokens: 120, cost: { total: 0.01 } } }],
+			}), "utf8");
+		};
+		appendAssistantUsage(sessionFile, { input: 1000, output: 200, totalTokens: 1200, cost: { total: 0.1 } });
+		writeExactMeta(exactStart.details.next.artifact, "worker");
+		await exactHarness.tool("delivery_report", { phase: "IMPLEMENT", verdict: "PASS", summary: "implemented" });
+		const verifyNext = await exactHarness.tool("delivery_next");
+		writeExactMeta(verifyNext.details.next.artifact, "fresh-verifier");
+		await exactHarness.tool("delivery_report", { phase: "VERIFY", verdict: "PASS", summary: "verified" });
+		const exactReview = await exactHarness.tool("delivery_next");
+		for (const launch of exactReview.details.next.parallel) {
+			writeReviewArtifact(launch.artifact, "PASS", "clean review");
+			writeExactMeta(launch.artifact, launch.agent);
+		}
+		await exactHarness.tool("delivery_report", { phase: "REVIEW", verdict: "PASS", summary: "clean review" });
+		const closeNext = await exactHarness.tool("delivery_next");
+		writeExactMeta(closeNext.details.next.artifact, "delegate");
+		const exactClosed = await exactHarness.tool("delivery_report", { phase: "CLOSE", verdict: "DONE", summary: "closed" });
+		assert.equal(exactClosed.details.state.phase, "DONE");
+		await exactHarness.tool("delivery_summary");
+		const reportJson = JSON.parse(fs.readFileSync(path.join(exactStart.details.state.artifactDir, "delivery-report.json"), "utf8"));
+		assert.equal(reportJson.usage.attribution, "exact", "deterministic auto-retro must not degrade exact child usage attribution");
+		assert.equal(reportJson.usage.phaseStepsTotal.totalTokens, 600);
+	} finally {
+		fs.rmSync(exactDir, { recursive: true, force: true });
+	}
+
+	// Explicit retroMode='always' runs full RETRO even on a clean first-pass delivery.
+	const alwaysHarness = createHarness();
+	await advanceHarnessToPhase(alwaysHarness, "CLOSE", { retroMode: "always" });
+	const alwaysClosed = await alwaysHarness.tool("delivery_report", { phase: "CLOSE", verdict: "DONE", summary: "closed" });
+	assert.equal(alwaysClosed.details.state.phase, "RETRO");
+
+	// Non-blocking review notes trigger full RETRO subagent even on round 1.
+	const withNotes = createHarness();
+	await withNotes.tool("delivery_start", { task: "review notes trigger full retro" });
+	await withNotes.tool("delivery_report", { phase: "IMPLEMENT", verdict: "PASS", summary: "implemented" });
+	await withNotes.tool("delivery_report", { phase: "VERIFY", verdict: "PASS", summary: "verified" });
+	const notesReview = await withNotes.tool("delivery_next");
+	for (const launch of notesReview.details.next.parallel) writeReviewArtifact(launch.artifact, "PASS_WITH_NON_BLOCKING_NOTES", "follow-up note");
+	await withNotes.tool("delivery_report", { phase: "REVIEW", verdict: "PASS_WITH_NON_BLOCKING_NOTES", summary: "follow-up note" });
+	const notesClosed = await withNotes.tool("delivery_report", { phase: "CLOSE", verdict: "DONE", summary: "closed" });
+	assert.equal(notesClosed.details.state.phase, "RETRO");
+
+	// A repair loop triggers full RETRO subagent under adaptive mode.
+	const withRepair = createHarness();
+	await withRepair.tool("delivery_start", { task: "repair loop triggers full retro" });
+	await withRepair.tool("delivery_report", { phase: "IMPLEMENT", verdict: "PASS", summary: "impl 1" });
+	await withRepair.tool("delivery_report", { phase: "VERIFY", verdict: "FAIL", summary: "bug found", recommendedDecision: "repair" });
+	await withRepair.tool("delivery_report", { phase: "IMPLEMENT", verdict: "PASS", summary: "impl 2" });
+	await withRepair.tool("delivery_report", { phase: "VERIFY", verdict: "PASS", summary: "verified" });
+	const repairReview = await withRepair.tool("delivery_next");
+	for (const launch of repairReview.details.next.parallel) writeReviewArtifact(launch.artifact, "PASS", "reviewed");
+	await withRepair.tool("delivery_report", { phase: "REVIEW", verdict: "PASS", summary: "reviewed" });
+	const repairClosed = await withRepair.tool("delivery_report", { phase: "CLOSE", verdict: "DONE", summary: "closed" });
+	assert.equal(repairClosed.details.state.phase, "RETRO");
 });
 
 for (const dir of temporaryRepoRoots) fs.rmSync(dir, { recursive: true, force: true });

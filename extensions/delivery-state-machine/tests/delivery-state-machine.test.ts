@@ -3416,6 +3416,352 @@ await runTest("PPE-005: a configured artifact root resolves against the delivery
 	assert.equal(afterPhase.details.state.artifactDir, artifactDir, "artifact directory must be stable across phases");
 });
 
+await runTest("session reuse materializes attempt-specific IMPLEMENT resume launches and falls back cleanly to fresh launchRef", async () => {
+	const { root, worktree } = createTemporaryRepoWithWorktree("delivery-sm-reuse-impl-");
+	const harness = createHarness({ cwd: root });
+	const started = await harness.tool("delivery_start", {
+		task: "implement with session reuse",
+		deliveryRoot: worktree,
+		sessionStrategy: "reuse",
+	});
+	assert.equal(started.details.state.sessionStrategy, "reuse");
+	assert.equal(started.details.next.sessionStrategy, "reuse");
+	assert.equal(started.details.next.resumeRunId, undefined);
+	assert.equal(started.details.next.resumeRef, undefined);
+
+	await harness.tool("delivery_report", {
+		phase: "IMPLEMENT",
+		verdict: "PASS",
+		summary: "initial implementation",
+		subagentRunId: "imp-run-1",
+	});
+	await harness.tool("delivery_report", {
+		phase: "VERIFY",
+		verdict: "FAIL",
+		summary: "missing null guard on parser input",
+		recommendedDecision: "repair",
+	});
+
+	const previousExpose = process.env.DSM_SMOKE_EXPOSE_CHILD_PROMPTS;
+	delete process.env.DSM_SMOKE_EXPOSE_CHILD_PROMPTS;
+	let pointerNext: any;
+	try {
+		pointerNext = await harness.tool("delivery_next");
+		assert.equal("resumePrompt" in pointerNext.details.next, false, "production responses must hide resumePrompt");
+		assert.equal("childPrompt" in pointerNext.details.next, false);
+	} finally {
+		if (previousExpose === undefined) delete process.env.DSM_SMOKE_EXPOSE_CHILD_PROMPTS;
+		else process.env.DSM_SMOKE_EXPOSE_CHILD_PROMPTS = previousExpose;
+	}
+
+	const repairNext = await harness.tool("delivery_next");
+	assert.equal(repairNext.details.next.phase, "IMPLEMENT");
+	assert.equal(repairNext.details.next.resumeRunId, "imp-run-1");
+	assert.equal(repairNext.details.next.resumeRef, "DSM_RESUME_REF:IMPLEMENT:2:0");
+	assert.equal(repairNext.details.next.launchRef, "DSM_LAUNCH_REF:IMPLEMENT:2:0");
+	assert.match(repairNext.details.next.output, /01-implementation-2\.md$/);
+	assert.match(repairNext.content[0].text, /DSM_RESUME_REF:IMPLEMENT:2:0/);
+	assert.match(repairNext.details.next.resumePrompt, /missing null guard on parser input/);
+	assert.match(repairNext.details.next.resumePrompt, /01-implementation-2\.md/);
+
+	// Canonical action='resume' with resumeRef strips disallowed model override and sets exact attempt-2 output + sticky cwd.
+	const resumeViaAction: any = {
+		action: "resume",
+		id: "imp-run-1",
+		message: repairNext.details.next.resumeRef,
+		model: "forbidden/override",
+		output: "/tmp/attempt-1-wrong.md",
+		outputMode: "inline",
+		cwd: root,
+	};
+	assert.equal(await harness.emit("tool_call", { toolName: "subagent", input: resumeViaAction }), undefined);
+	assert.equal(resumeViaAction.action, "resume");
+	assert.equal(resumeViaAction.id, "imp-run-1");
+	assert.equal(resumeViaAction.message, repairNext.details.next.resumePrompt);
+	assert.equal(resumeViaAction.output, repairNext.details.next.output);
+	assert.equal(resumeViaAction.outputMode, "file-only");
+	assert.equal(resumeViaAction.acceptance, false);
+	assert.equal(resumeViaAction.cwd, worktree);
+	assert.equal("model" in resumeViaAction, false);
+	assert.equal("agent" in resumeViaAction, false);
+	assert.equal("task" in resumeViaAction, false);
+
+	// Direct action='resume' matching planned resumeRunId also gets canonicalized so attempt-1 artifact is never overwritten.
+	const resumeDirect: any = { action: "resume", id: "imp-run-1", message: "fix the bug", cwd: root };
+	assert.equal(await harness.emit("tool_call", { toolName: "subagent", input: resumeDirect }), undefined);
+	assert.equal(resumeDirect.message, repairNext.details.next.resumePrompt);
+	assert.equal(resumeDirect.output, repairNext.details.next.output);
+	assert.equal(resumeDirect.outputMode, "file-only");
+	assert.equal(resumeDirect.cwd, worktree);
+
+	// Shorthand task=resumeRef also materializes into canonical action='resume'.
+	const resumeViaTask: any = { task: repairNext.details.next.resumeRef, cwd: root };
+	assert.equal(await harness.emit("tool_call", { toolName: "subagent", input: resumeViaTask }), undefined);
+	assert.equal(resumeViaTask.action, "resume");
+	assert.equal(resumeViaTask.id, "imp-run-1");
+	assert.equal(resumeViaTask.output, repairNext.details.next.output);
+	assert.equal(resumeViaTask.cwd, worktree);
+
+	// Mismatched resume id and stale resumeRef are blocked; non-resume management actions stay unblocked.
+	const wrongId: any = { action: "resume", id: "imp-run-other", message: repairNext.details.next.resumeRef };
+	assert.match(
+		(await harness.emit("tool_call", { toolName: "subagent", input: wrongId }))?.reason ?? "",
+		/does not match planned resumeRunId=imp-run-1/,
+	);
+	assert.match(
+		(await harness.emit("tool_call", { toolName: "subagent", input: { action: "resume", id: "imp-run-1", message: "DSM_RESUME_REF:IMPLEMENT:99:0" } }))?.reason ?? "",
+		/stale delivery resume reference/i,
+	);
+	for (const action of ["status", "list", "steer", "interrupt"]) {
+		assert.equal(await harness.emit("tool_call", { toolName: "subagent", input: { action, id: "imp-run-1" } }), undefined);
+	}
+
+	// Fresh fallback using launchRef still works for the same attempt-2 artifact path.
+	const freshFallback: any = { agent: "worker", task: repairNext.details.next.launchRef, cwd: root };
+	assert.equal(await harness.emit("tool_call", { toolName: "subagent", input: freshFallback }), undefined);
+	assert.equal(freshFallback.action, undefined);
+	assert.equal(freshFallback.agent, "worker");
+	assert.equal(freshFallback.task, repairNext.details.next.childPrompt);
+	assert.equal(freshFallback.output, repairNext.details.next.output);
+	assert.equal(freshFallback.cwd, worktree);
+
+	// Reporting attempt 2 chains lastImplementRunId to the latest run id.
+	const impl2 = await harness.tool("delivery_report", {
+		phase: "IMPLEMENT",
+		verdict: "PASS",
+		summary: "added null guard",
+		subagentRunId: "imp-run-2",
+	});
+	assert.equal(impl2.details.state.lastImplementRunId, "imp-run-2");
+});
+
+await runTest("session reuse parallel two-stage REVIEW uses dsm.delivery-launches resumeRefs and enforces fresh clean_pass", async () => {
+	const harness = createHarness();
+	await harness.emit("session_start");
+	await harness.tool("delivery_start", {
+		task: "parallel two-stage review reuse",
+		sessionStrategy: "reuse",
+		maxRounds: { IMPLEMENT: 3, VERIFY: 3, REVIEW: 2 },
+	});
+	await harness.tool("delivery_report", { phase: "IMPLEMENT", verdict: "PASS", summary: "implemented", subagentRunId: "imp-1" });
+	await harness.tool("delivery_report", { phase: "VERIFY", verdict: "PASS", summary: "verified" });
+
+	const review1 = await harness.tool("delivery_next");
+	assert.equal(review1.details.next.reviewMode, "fresh");
+	assert.equal(review1.details.next.parallel.length, 2);
+	for (const launch of review1.details.next.parallel) writeReviewArtifact(launch.artifact, "FAIL", "missing edge test");
+
+	// Report REVIEW round 1 FAIL with stepUsage runIds only (no usageDelta) -> must capture both child runIds.
+	const failedReview1 = await harness.tool("delivery_report", {
+		phase: "REVIEW",
+		verdict: "FAIL",
+		summary: "missing edge test",
+		recommendedDecision: "repair",
+		stepUsage: [
+			{ childIndex: 0, subagentRunId: "rev-1a" },
+			{ childIndex: 1, subagentRunId: "rev-1b" },
+		],
+	});
+	assert.equal(failedReview1.details.state.phase, "IMPLEMENT");
+	assert.deepEqual(failedReview1.details.state.lastReviewRunIds, ["rev-1a", "rev-1b"]);
+
+	await harness.tool("delivery_report", { phase: "IMPLEMENT", verdict: "PASS", summary: "added edge test", subagentRunId: "imp-2" });
+	await harness.tool("delivery_report", { phase: "VERIFY", verdict: "PASS", summary: "re-verified" });
+
+	// Now on REVIEW round 2 (== maxRounds.REVIEW): stage 1 verify_fix.
+	const review2 = await harness.tool("delivery_next");
+	assert.equal(review2.details.next.reviewMode, "verify_fix");
+	assert.equal(review2.details.state.reviewRound, 2);
+	assert.equal(review2.details.state.reviewAttempt, 2);
+	const [p0, p1] = review2.details.next.parallel;
+	assert.equal(p0.resumeRunId, "rev-1a");
+	assert.equal(p0.resumeRef, "DSM_RESUME_REF:REVIEW:2:0");
+	assert.equal(p1.resumeRunId, "rev-1b");
+	assert.equal(p1.resumeRef, "DSM_RESUME_REF:REVIEW:2:1");
+
+	// Direct action='resume' for parallel REVIEW is blocked with workflow guidance.
+	assert.match(
+		(await harness.emit("tool_call", { toolName: "subagent", input: { action: "resume", id: "rev-1a", message: p0.resumeRef } }))?.reason ?? "",
+		/Parallel delivery resume references must use workflow=dsm\.delivery-launches/,
+	);
+
+	// Workflow resource expands parallel resumeRefs into valid runs.all resume calls with exact attempt-2 outputs and no agent/model.
+	const resumeResolution = harness.resolveWorkflow("dsm.delivery-launches", { launchRefs: [p0.resumeRef, p1.resumeRef] });
+	if (!resumeResolution.ok) throw new Error(resumeResolution.error);
+	assert.deepEqual(hostWorkflowScript.validateWorkflowScript(resumeResolution.resource.script).errors, []);
+	const resumeCalls = JSON.parse(resumeResolution.resource.script.slice("return runs.all(".length, -2));
+	assert.equal(resumeCalls.length, 2);
+	for (const [index, call] of resumeCalls.entries()) {
+		const planned = review2.details.next.parallel[index];
+		assert.equal(call.resume, planned.resumeRunId);
+		assert.equal(call.task, planned.resumePrompt);
+		assert.equal(call.output, planned.output);
+		assert.equal(call.outputMode, "file-only");
+		assert.equal(call.acceptance, false);
+		assert.equal("agent" in call, false);
+		assert.equal("model" in call, false);
+		assert.match(call.task, new RegExp(path.basename(planned.output).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+	}
+
+	// Mixed resumeRef + fresh launchRef fallback also resolves cleanly and validates.
+	const mixedResolution = harness.resolveWorkflow("dsm.delivery-launches", { launchRefs: [p0.resumeRef, p1.launchRef] });
+	if (!mixedResolution.ok) throw new Error(mixedResolution.error);
+	assert.deepEqual(hostWorkflowScript.validateWorkflowScript(mixedResolution.resource.script).errors, []);
+	const mixedCalls = JSON.parse(mixedResolution.resource.script.slice("return runs.all(".length, -2));
+	assert.equal(mixedCalls[0].resume, "rev-1a");
+	assert.equal(mixedCalls[1].agent, p1.agent);
+
+	// Passing stage 1 verify_fix on final reviewRound (2/2) MUST still schedule stage 2 clean_pass (attempt 3).
+	for (const launch of review2.details.next.parallel) writeReviewArtifact(launch.artifact, "PASS", "fix verified");
+	const afterVerifyFix = await harness.tool("delivery_report", {
+		phase: "REVIEW",
+		verdict: "PASS",
+		summary: "resumed reviewers verified fixes",
+	});
+	assert.equal(afterVerifyFix.details.state.phase, "REVIEW");
+	assert.equal(afterVerifyFix.details.state.reviewCleanPassPending, true);
+	assert.equal(afterVerifyFix.details.state.reviewRound, 2, "clean_pass must not consume a reviewRound budget slot");
+	assert.equal(afterVerifyFix.details.state.reviewAttempt, 3);
+
+	const review3 = await harness.tool("delivery_next");
+	assert.equal(review3.details.next.reviewMode, "clean_pass");
+	assert.equal(review3.details.next.resumeRunId, undefined);
+	assert.equal(review3.details.next.resumeRef, undefined);
+	for (const launch of review3.details.next.parallel) {
+		assert.equal(launch.resumeRunId, undefined);
+		assert.equal(launch.resumeRef, undefined);
+		assert.match(launch.launchRef, /^DSM_LAUNCH_REF:REVIEW:3:[01]$/);
+		assert.match(launch.output, /03-review-3-0[12]-/);
+	}
+
+	// Stage 2 clean_pass mechanically blocks resume via action='resume', workflowScript, and workflow resumeRef,
+	// while keeping read/control management actions unblocked.
+	assert.match(
+		(await harness.emit("tool_call", { toolName: "subagent", input: { action: "resume", id: "rev-1a", message: "recheck" } }))?.reason ?? "",
+		/clean_pass.*fresh unbiased/i,
+	);
+	assert.match(
+		(await harness.emit("tool_call", { toolName: "subagent", input: { workflowScript: "return runs.run('r', { resume: 'rev-1a', task: 'check' });" } }))?.reason ?? "",
+		/clean_pass.*fresh unbiased/i,
+	);
+	assert.match(
+		(await harness.emit("tool_call", { toolName: "subagent", input: { workflowScript: "return runs.run('r', { agent: 'reviewer', task: 'DSM_RESUME_REF:REVIEW:3:0' });" } }))?.reason ?? "",
+		/Nested delivery launch references must use workflow=dsm\.delivery-launches/,
+	);
+	for (const action of ["status", "list", "steer", "interrupt"]) {
+		assert.equal(await harness.emit("tool_call", { toolName: "subagent", input: { action, id: "rev-1a" } }), undefined);
+	}
+	const blockedCleanPassResume = harness.resolveWorkflow("dsm.delivery-launches", {
+		launchRefs: ["DSM_RESUME_REF:REVIEW:3:0", "DSM_RESUME_REF:REVIEW:3:1"],
+	});
+	assert.equal(blockedCleanPassResume.ok, false);
+	assert.match(String(blockedCleanPassResume.error), /clean_pass.*fresh/i);
+
+	// Fresh clean_pass resolves and advances cleanly to CLOSE while clearing lastReviewRunIds.
+	const cleanPassResolution = harness.resolveWorkflow("dsm.delivery-launches", {
+		launchRefs: review3.details.next.parallel.map((launch: any) => launch.launchRef),
+	});
+	if (!cleanPassResolution.ok) throw new Error(cleanPassResolution.error);
+	assert.deepEqual(hostWorkflowScript.validateWorkflowScript(cleanPassResolution.resource.script).errors, []);
+	for (const launch of review3.details.next.parallel) writeReviewArtifact(launch.artifact, "PASS", "clean pass verified");
+	const afterCleanPass = await harness.tool("delivery_report", {
+		phase: "REVIEW",
+		verdict: "PASS",
+		summary: "fresh clean pass succeeded",
+	});
+	assert.equal(afterCleanPass.details.state.phase, "CLOSE");
+	assert.equal(afterCleanPass.details.state.reviewCleanPassPending, undefined);
+	assert.equal(afterCleanPass.details.state.lastReviewRunIds, undefined);
+	await harness.shutdown();
+});
+
+await runTest("two-stage REVIEW clean_pass failure preserves repair budget and slim toolResult reconstruction preserves state", async () => {
+	const harness = createHarness();
+	await harness.tool("delivery_start", {
+		task: "clean pass failure budget and reconstruction",
+		sessionStrategy: "reuse",
+		maxRounds: { IMPLEMENT: 3, VERIFY: 3, REVIEW: 3 },
+	});
+	await harness.tool("delivery_report", { phase: "IMPLEMENT", verdict: "PASS", summary: "impl 1", subagentRunId: "imp-1" });
+	await harness.tool("delivery_report", { phase: "VERIFY", verdict: "PASS", summary: "verify 1" });
+	// Report REVIEW round 1 FAIL with sparse leading-null stepUsage (only childIndex 1 has a runId) -> child 0 stays fresh, child 1 resumes.
+	const rev1 = await harness.tool("delivery_next");
+	for (const launch of rev1.details.next.parallel) writeReviewArtifact(launch.artifact, "FAIL", "finding 1");
+	const sparseFail = await harness.tool("delivery_report", {
+		phase: "REVIEW",
+		verdict: "FAIL",
+		summary: "finding 1",
+		recommendedDecision: "repair",
+		stepUsage: [{ childIndex: 1, subagentRunId: "rev-1b" }],
+	});
+	assert.deepEqual(sparseFail.details.state.lastReviewRunIds, [null, "rev-1b"]);
+	await harness.tool("delivery_report", { phase: "IMPLEMENT", verdict: "PASS", summary: "impl 2", subagentRunId: "imp-2" });
+	await harness.tool("delivery_report", { phase: "VERIFY", verdict: "PASS", summary: "verify 2" });
+	const rev2 = await harness.tool("delivery_next");
+	assert.equal(rev2.details.next.parallel[0].resumeRunId, undefined);
+	assert.equal(rev2.details.next.parallel[0].resumeRef, undefined);
+	assert.equal(rev2.details.next.parallel[1].resumeRunId, "rev-1b");
+	assert.equal(rev2.details.next.parallel[1].resumeRef, "DSM_RESUME_REF:REVIEW:2:1");
+	for (const launch of rev2.details.next.parallel) writeReviewArtifact(launch.artifact, "PASS", "fix verified");
+	await harness.tool("delivery_report", { phase: "REVIEW", verdict: "PASS", summary: "verify_fix passed" });
+
+	// Stage 2 clean_pass (attempt 3, reviewRound still 2/3) fails -> must auto-repair to IMPLEMENT #3 and update lastReviewRunIds.
+	const rev3 = await harness.tool("delivery_next");
+	for (const launch of rev3.details.next.parallel) writeReviewArtifact(launch.artifact, "FAIL", "fresh reviewer found regression");
+	const cleanPassFail = await harness.tool("delivery_report", {
+		phase: "REVIEW",
+		verdict: "FAIL",
+		summary: "fresh reviewer found regression",
+		recommendedDecision: "repair",
+		stepUsage: [
+			{ childIndex: 0, subagentRunId: "rev-3a" },
+			{ childIndex: 1, subagentRunId: "rev-3b" },
+		],
+	});
+	assert.equal(cleanPassFail.details.state.phase, "IMPLEMENT", "clean_pass failure on round 2/3 must still auto-repair");
+	assert.deepEqual(cleanPassFail.details.state.lastReviewRunIds, ["rev-3a", "rev-3b"]);
+
+	// Reconstructing a session whose branch has persisted custom entries followed by a slim toolResult snapshot keeps history/steps intact.
+	const branchEntries = [
+		...harness.appendedEntries,
+		{
+			type: "message",
+			message: { role: "toolResult", toolName: "delivery_report", details: { state: cleanPassFail.details.state } },
+		},
+	];
+	const restored = createHarness({ branchEntries });
+	await restored.emit("session_start");
+	const restoredStatus = await restored.tool("delivery_status");
+	assert.equal(restoredStatus.details.state.phase, "IMPLEMENT");
+	assert.equal(restoredStatus.details.state.lastImplementRunId, "imp-2");
+	assert.deepEqual(restoredStatus.details.state.lastReviewRunIds, ["rev-3a", "rev-3b"]);
+	assert.ok(restoredStatus.details.state.history.length >= 6, "slim toolResult must not wipe persisted history");
+	assert.ok(restoredStatus.details.state.steps.length >= 6, "slim toolResult must not wipe persisted steps");
+
+	// A slim toolResult snapshot that clears review/pending fields must actually clear them on reconstruction.
+	const clearedSnapshot = {
+		...cleanPassFail.details.state,
+		phase: "CLOSE",
+		readyToClose: true,
+	};
+	delete clearedSnapshot.lastReviewRunIds;
+	delete clearedSnapshot.reviewCleanPassPending;
+	delete clearedSnapshot.pendingIssue;
+	const clearedRestored = createHarness({
+		branchEntries: [
+			...harness.appendedEntries,
+			{ type: "message", message: { role: "toolResult", toolName: "delivery_report", details: { state: clearedSnapshot } } },
+		],
+	});
+	await clearedRestored.emit("session_start");
+	const clearedStatus = await clearedRestored.tool("delivery_status");
+	assert.equal(clearedStatus.details.state.phase, "CLOSE");
+	assert.equal(clearedStatus.details.state.lastReviewRunIds, undefined);
+	assert.equal(clearedStatus.details.state.reviewCleanPassPending, false);
+	assert.equal(clearedStatus.details.state.pendingIssue, undefined);
+	assert.ok(clearedStatus.details.state.history.length >= 6);
+});
+
 for (const dir of temporaryRepoRoots) fs.rmSync(dir, { recursive: true, force: true });
 temporaryRepoRoots.clear();
 

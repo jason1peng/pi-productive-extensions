@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { RunnablePhase, ThinkingLevel } from "../../extensions/delivery-state-machine/phase-config.ts";
+import { THINKING_LEVELS, type RunnablePhase, type ThinkingLevel } from "../../extensions/delivery-state-machine/phase-config.ts";
 import { importMartianDataset, MARTIAN_REPOS, type MartianRepoKey } from "./import-martian.ts";
 import { judgeRunPair } from "./judge.ts";
 import { formatCompareReport, formatRunReport } from "./report.ts";
@@ -49,7 +49,7 @@ function usage(): string {
 		"Import-martian options:",
 		`  --repo <name>                        One of: ${MARTIAN_REPOS.join(", ")} (default: cal_dot_com)`,
 		"  --limit <n>                          Max PRs to import (default: 5)",
-		"  --max-diff-bytes <n>                 Skip PR diffs larger than N bytes (default: 60000)",
+		"  --max-diff-bytes <n>                 Skip PR diffs larger than N bytes (default: 35000)",
 		"  --out <path.json>                    Output dataset path (default: evals/dsm/datasets/martian-<repo>.json)",
 	].join("\n");
 }
@@ -84,18 +84,49 @@ function oneFlag(flags: Map<string, string[]>, key: string): string | undefined 
 	return vals ? vals[vals.length - 1] : undefined;
 }
 
+export function parsePositiveNumber(raw: string | undefined, flagName: string, fallback: number, integer = false): number {
+	if (raw === undefined) return fallback;
+	const n = Number(raw);
+	if (!Number.isFinite(n) || n <= 0 || (integer && !Number.isInteger(n))) {
+		throw new Error(`Invalid --${flagName} "${raw}": expected a positive ${integer ? "integer" : "number"}.`);
+	}
+	return n;
+}
+
+export function deriveMarkdownReportPath(outJson: string): string {
+	return /\.json$/i.test(outJson) ? outJson.replace(/\.json$/i, ".md") : `${outJson}.md`;
+}
+
+const VALID_SUITES = new Set<EvalSuite>(["all", "phase", "e2e"]);
+const VALID_PHASES = new Set<TaskPhase>(["IMPLEMENT", "VERIFY", "REVIEW", "CLOSE", "E2E"]);
+const VALID_RUNNABLE_PHASES = new Set<RunnablePhase>(["IMPLEMENT", "VERIFY", "REVIEW", "CLOSE", "RETRO"]);
+const VALID_THINKING = new Set<string>(THINKING_LEVELS);
+
 async function cmdRun(flags: Map<string, string[]>) {
-	const suite = (oneFlag(flags, "suite") ?? "phase") as EvalSuite;
-	const phases = flags.get("phase")?.map((p) => p.toUpperCase() as TaskPhase);
+	const suiteRaw = oneFlag(flags, "suite") ?? "phase";
+	if (!VALID_SUITES.has(suiteRaw as EvalSuite)) {
+		throw new Error(`Invalid --suite "${suiteRaw}": expected all, phase, or e2e.`);
+	}
+	const suite = suiteRaw as EvalSuite;
+
+	const phases = flags.get("phase")?.map((p) => {
+		const upper = p.toUpperCase() as TaskPhase;
+		if (!VALID_PHASES.has(upper)) throw new Error(`Invalid --phase "${p}": expected one of ${[...VALID_PHASES].join(", ")}.`);
+		return upper;
+	});
 	const taskIds = flags.get("task");
-	const reps = Math.max(1, Number(oneFlag(flags, "reps") ?? "1"));
+	const reps = parsePositiveNumber(oneFlag(flags, "reps"), "reps", 1, true);
 	const defaultModel = oneFlag(flags, "model") ?? DEFAULT_MODEL;
-	const thinking = oneFlag(flags, "thinking") as ThinkingLevel | undefined;
+	const thinkingRaw = oneFlag(flags, "thinking");
+	if (thinkingRaw !== undefined && !VALID_THINKING.has(thinkingRaw)) {
+		throw new Error(`Invalid --thinking "${thinkingRaw}": expected one of ${THINKING_LEVELS.join(", ")}.`);
+	}
+	const thinking = thinkingRaw as ThinkingLevel | undefined;
 	const promptsDir = oneFlag(flags, "prompts-dir") ? path.resolve(oneFlag(flags, "prompts-dir")!) : undefined;
 	const label = oneFlag(flags, "label") ?? "candidate";
-	const concurrency = Math.max(1, Number(oneFlag(flags, "concurrency") ?? "2"));
-	const timeoutSec = Math.max(15, Number(oneFlag(flags, "timeout") ?? "300"));
-	const maxCostUsd = oneFlag(flags, "max-cost") ? Number(oneFlag(flags, "max-cost")) : undefined;
+	const concurrency = parsePositiveNumber(oneFlag(flags, "concurrency"), "concurrency", 2, true);
+	const timeoutSec = parsePositiveNumber(oneFlag(flags, "timeout"), "timeout", 300, true);
+	const maxCostUsd = oneFlag(flags, "max-cost") !== undefined ? parsePositiveNumber(oneFlag(flags, "max-cost"), "max-cost", 0, false) : undefined;
 	const dryRun = flags.has("dry-run");
 
 	const modelOverrides: Partial<Record<RunnablePhase, string>> = {};
@@ -103,7 +134,11 @@ async function cmdRun(flags: Map<string, string[]>) {
 		const eq = entry.indexOf("=");
 		if (eq === -1) throw new Error(`Invalid --model-override "${entry}"; expected PHASE=provider/model`);
 		const phase = entry.slice(0, eq).trim().toUpperCase() as RunnablePhase;
+		if (!VALID_RUNNABLE_PHASES.has(phase)) {
+			throw new Error(`Invalid phase "${phase}" in --model-override; expected one of ${[...VALID_RUNNABLE_PHASES].join(", ")}.`);
+		}
 		const model = entry.slice(eq + 1).trim();
+		if (!model) throw new Error(`Empty model in --model-override "${entry}".`);
 		modelOverrides[phase] = model;
 	}
 
@@ -157,7 +192,7 @@ async function cmdRun(flags: Map<string, string[]>) {
 	fs.writeFileSync(outJson, JSON.stringify(artifact, null, 2), "utf8");
 
 	const reportMd = formatRunReport(artifact);
-	const outMd = outJson.replace(/\.json$/i, ".md");
+	const outMd = deriveMarkdownReportPath(outJson);
 	fs.writeFileSync(outMd, reportMd, "utf8");
 
 	console.log("\n" + reportMd);
@@ -173,7 +208,11 @@ async function cmdCompare(positional: string[], flags: Map<string, string[]>) {
 	const runB = JSON.parse(fs.readFileSync(path.resolve(positional[1]), "utf8")) as EvalRunArtifact;
 
 	const judgeModel = oneFlag(flags, "judge");
-	const judgeThinking = (oneFlag(flags, "judge-thinking") ?? "low") as ThinkingLevel;
+	const judgeThinkingRaw = oneFlag(flags, "judge-thinking") ?? "low";
+	if (!VALID_THINKING.has(judgeThinkingRaw)) {
+		throw new Error(`Invalid --judge-thinking "${judgeThinkingRaw}": expected one of ${THINKING_LEVELS.join(", ")}.`);
+	}
+	const judgeThinking = judgeThinkingRaw as ThinkingLevel;
 	const includeFailed = flags.has("judge-all");
 
 	let judgeSummary;
@@ -184,27 +223,43 @@ async function cmdCompare(positional: string[], flags: Map<string, string[]>) {
 			const raw = JSON.parse(fs.readFileSync(path.resolve(datasetPath), "utf8")) as { tasks?: EvalTask[] } | EvalTask[];
 			for (const t of Array.isArray(raw) ? raw : (raw.tasks ?? [])) tasksById.set(t.id, t);
 		}
-		const agentDir = process.env.PI_CODING_AGENT_DIR ?? path.join(os.homedir(), ".pi", "agent");
+		const missingTaskIds = runA.trials.map((t) => t.taskId).filter((id) => !tasksById.has(id));
+		if (missingTaskIds.length > 0) {
+			console.warn(`Warning: ${new Set(missingTaskIds).size} task ID(s) not found in built-in catalog; pass --dataset <path.json> if comparing imported dataset runs.`);
+		}
+		const hostAgentDir = process.env.PI_CODING_AGENT_DIR ?? path.join(os.homedir(), ".pi", "agent");
+		const judgeAgentDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsm-eval-judge-"));
+		for (const f of ["auth.json", "models.json", "models-store.json"]) {
+			const src = path.join(hostAgentDir, f);
+			if (fs.existsSync(src)) fs.copyFileSync(src, path.join(judgeAgentDir, f));
+		}
 		console.log(`Running blinded AB/BA judge with ${judgeModel}...`);
-		judgeSummary = await judgeRunPair({
-			runA,
-			runB,
-			tasksById,
-			judgeModel,
-			includeFailed,
-			runJudgePrompt: async (prompt) => {
-				const res = await runPiCommand({
-					cwd: os.tmpdir(),
-					agentDir,
-					model: judgeModel,
-					thinking: judgeThinking,
-					prompt,
-					noTools: true,
-					timeoutMs: 90_000,
-				});
-				return { text: res.parsed.finalAssistantText, costUsd: res.parsed.usage.costUsd };
-			},
-		});
+		try {
+			judgeSummary = await judgeRunPair({
+				runA,
+				runB,
+				tasksById,
+				judgeModel,
+				includeFailed,
+				runJudgePrompt: async (prompt) => {
+					const res = await runPiCommand({
+						cwd: os.tmpdir(),
+						agentDir: judgeAgentDir,
+						model: judgeModel,
+						thinking: judgeThinking,
+						prompt,
+						noTools: true,
+						timeoutMs: 90_000,
+					});
+					if (res.timedOut) throw new Error(`Judge timed out after 90s (${judgeModel})`);
+					if (res.exitCode !== 0) throw new Error(`Judge exited with code ${res.exitCode}: ${res.stderr.slice(0, 300)}`);
+					if (res.parsed.apiError) throw new Error(`Judge API error: ${res.parsed.apiError}`);
+					return { text: res.parsed.finalAssistantText, costUsd: res.parsed.usage.costUsd };
+				},
+			});
+		} finally {
+			fs.rmSync(judgeAgentDir, { recursive: true, force: true });
+		}
 	}
 
 	const md = formatCompareReport(runA, runB, judgeSummary);
@@ -246,8 +301,8 @@ async function main() {
 		if (!MARTIAN_REPOS.includes(repo)) {
 			throw new Error(`Unsupported --repo "${repo}". Expected one of: ${MARTIAN_REPOS.join(", ")}`);
 		}
-		const limit = Math.max(1, Number(oneFlag(flags, "limit") ?? "5"));
-		const maxDiffBytes = Math.max(5_000, Number(oneFlag(flags, "max-diff-bytes") ?? "60000"));
+		const limit = parsePositiveNumber(oneFlag(flags, "limit"), "limit", 5, true);
+		const maxDiffBytes = parsePositiveNumber(oneFlag(flags, "max-diff-bytes"), "max-diff-bytes", 35_000, true);
 		const outPath = oneFlag(flags, "out") ? path.resolve(oneFlag(flags, "out")!) : undefined;
 		console.log(`Importing up to ${limit} PRs from withmartian/code-review-benchmark (${repo})...`);
 		const result = importMartianDataset({ repo, limit, maxDiffBytes, outPath });

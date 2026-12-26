@@ -11,42 +11,61 @@ function normalizeVerdict(raw: string): "PASS" | "FAIL" | "INCONCLUSIVE" {
 	return "INCONCLUSIVE";
 }
 
+function stripFencedCodeBlocks(text: string): string {
+	return text.replace(/```[\s\S]*?```/g, "");
+}
+
 /**
  * Extracts a normalized verdict ("PASS" | "FAIL" | "INCONCLUSIVE") from a VERIFY or REVIEW artifact/text.
  * Follows DSM's `RESULT: <verdict>` contract first, with fallbacks for `Verdict:` headings.
+ * Ignores fenced code blocks and template strings like `RESULT: PASS|FAIL`.
  */
 export function extractVerdict(text: string, phase: "VERIFY" | "REVIEW"): string | undefined {
 	if (!text.trim()) return undefined;
+	const cleaned = stripFencedCodeBlocks(text);
 	const valid = phase === "VERIFY"
 		? ["PASS", "FAIL", "INCONCLUSIVE"]
 		: ["PASS_WITH_NON_BLOCKING_NOTES", "PASS", "FAIL", "APPROVE", "REQUEST_CHANGES"];
 	const pattern = valid.join("|");
+	// End anchor: must be followed by whitespace, end-of-line, closing markdown, or sentence punctuation — never `|`
+	const endBoundary = `(?=[\\s*_\`.,;)]|$)`;
 
-	// 1. Canonical DSM `RESULT: <verdict>` line
-	const resultMatch = new RegExp(`(?:^|\\n)\\s*(?:\\*{0,2}|\\\`{0,1})RESULT(?:\\*{0,2}|\\\`{0,1})\\s*:\\s*(?:\\*{0,2}|\\\`{0,1})(${pattern})(?:\\*{0,2}|\\\`{0,1})\\b`, "i").exec(text);
+	// 1. Canonical DSM `RESULT: <verdict>` (supports `RESULT: FAIL`, `**RESULT:** FAIL`, `` `RESULT: FAIL` ``)
+	const resultMatch = new RegExp(
+		`(?:^|\\n)\\s*(?:\\*{0,2}|\\\`{0,1})RESULT\\s*:\\s*(?:\\*{0,2})\\s*(?:\\*{0,2}|\\\`{0,1})(${pattern})(?:\\*{0,2}|\\\`{0,1})${endBoundary}`,
+		"i",
+	).exec(cleaned);
 	if (resultMatch) return normalizeVerdict(resultMatch[1]);
 
-	// 2. Explicit "## Verdict" section or "Verdict: ..." line
-	const headerMatch = new RegExp(`(?:^|\\n)(?:#+\\s*Verdict\\s*\\n+\\s*|\\*{0,2}Verdict\\*{0,2}\\s*[:\\-]\\s*)(?:\\*{0,2}|\\\`{0,1})(${pattern})(?:\\*{0,2}|\\\`{0,1})\\b`, "i").exec(text);
-	if (headerMatch) return normalizeVerdict(headerMatch[1]);
+	const boldResultMatch = new RegExp(
+		`(?:^|\\n)\\s*\\*{1,2}RESULT\\*{1,2}\\s*:\\s*(?:\\*{0,2}|\\\`{0,1})(${pattern})(?:\\*{0,2}|\\\`{0,1})${endBoundary}`,
+		"i",
+	).exec(cleaned);
+	if (boldResultMatch) return normalizeVerdict(boldResultMatch[1]);
 
-	// 3. Standalone verdict token on its own line
-	const lineMatch = new RegExp(`(?:^|\\n)\\s*(?:\\*{0,2}|\\\`{0,1})(${pattern})(?:\\*{0,2}|\\\`{0,1})\\s*(?:$|\\n)`, "i").exec(text);
-	if (lineMatch) return normalizeVerdict(lineMatch[1]);
+	// 2. Explicit "## Verdict" section or "Verdict: ..." / "**Verdict:** ..." line
+	const headerMatch = new RegExp(
+		`(?:^|\\n)(?:#+\\s*Verdict\\s*\\n+\\s*|\\*{0,2}Verdict\\s*:\\*{0,2}\\s*|\\*{0,2}Verdict\\*{0,2}\\s*[:\\-]\\s*)(?:\\*{0,2}|\\\`{0,1})(${pattern})(?:\\*{0,2}|\\\`{0,1})${endBoundary}`,
+		"i",
+	).exec(cleaned);
+	if (headerMatch) return normalizeVerdict(headerMatch[1]);
 
 	return undefined;
 }
 
 /**
- * Merges parallel REVIEW verdicts using DSM semantics:
- * any FAIL -> FAIL; all PASS (including PASS_WITH_NON_BLOCKING_NOTES) -> PASS.
+ * Merges parallel REVIEW verdicts using DSM's conservative precedence:
+ * - Any FAIL -> FAIL
+ * - Any missing (undefined) or INCONCLUSIVE -> INCONCLUSIVE (never PASS)
+ * - All PASS (including PASS_WITH_NON_BLOCKING_NOTES) -> PASS
  */
 export function mergeReviewVerdicts(verdicts: Array<string | undefined>): string | undefined {
-	const present = verdicts.filter((v): v is string => Boolean(v));
-	if (present.length === 0) return undefined;
-	if (present.includes("FAIL")) return "FAIL";
-	if (present.every((v) => v === "PASS")) return "PASS";
-	return present[0];
+	if (verdicts.length === 0) return undefined;
+	if (verdicts.every((v) => v === undefined)) return undefined;
+	if (verdicts.includes("FAIL")) return "FAIL";
+	if (verdicts.some((v) => v === undefined || v === "INCONCLUSIVE")) return "INCONCLUSIVE";
+	if (verdicts.every((v) => v === "PASS")) return "PASS";
+	return "INCONCLUSIVE";
 }
 
 function runHiddenTests(repoDir: string, task: EvalTask): { passed: boolean; output: string } {
@@ -79,8 +98,12 @@ function scoreFindings(text: string, task: EvalTask): { matched: string[]; misse
 	const matched: string[] = [];
 	const missed: string[] = [];
 	for (const finding of findings) {
-		const hit = finding.patterns.some((pat) => new RegExp(pat, "i").test(text));
-		if (hit) matched.push(finding.id);
+		const required = Math.max(1, Math.min(finding.minPatternMatches ?? 1, finding.patterns.length));
+		let hits = 0;
+		for (const pat of finding.patterns) {
+			if (new RegExp(pat, "i").test(text)) hits += 1;
+		}
+		if (hits >= required) matched.push(finding.id);
 		else missed.push(finding.id);
 	}
 	return { matched, missed, recall: matched.length / findings.length };

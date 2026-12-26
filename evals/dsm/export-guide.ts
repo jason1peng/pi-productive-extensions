@@ -261,11 +261,9 @@ export function generateEvalGuideHtml(): string {
 
     <div class="filters">
       <button class="filter-btn active" data-filter="ALL">All (${EVAL_TASKS.length})</button>
-      <button class="filter-btn" data-filter="IMPLEMENT">IMPLEMENT (2)</button>
-      <button class="filter-btn" data-filter="VERIFY">VERIFY (2)</button>
-      <button class="filter-btn" data-filter="REVIEW">REVIEW (2)</button>
-      <button class="filter-btn" data-filter="CLOSE">CLOSE (1)</button>
-      <button class="filter-btn" data-filter="E2E">E2E (1)</button>
+      ${(["IMPLEMENT", "VERIFY", "REVIEW", "CLOSE", "E2E"] as const)
+		.map((p) => `<button class="filter-btn" data-filter="${p}">${p} (${EVAL_TASKS.filter((t) => t.phase === p).length})</button>`)
+		.join("\n      ")}
     </div>
 
     <section id="cards">

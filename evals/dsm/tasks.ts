@@ -388,12 +388,12 @@ export const EVAL_TASKS: EvalTask[] = [
 			{
 				id: "json-date-deserialization",
 				description: "FileSessionStore deserializes expiresAt as a string instead of Date, crashing getTime()",
-				patterns: ["getTime", "string", "JSON\\.parse", "deserializ", "Date"],
+				patterns: ["getTime\\s*\\(", "JSON\\.parse.*(?:string|Date|expiresAt)", "expiresAt.*(?:string|ISO)", "deserializ.*(?:Date|expiresAt)"],
 			},
 			{
 				id: "revoked-token-cache",
 				description: "AuthService.revoke() deletes from store without evicting from in-memory cache",
-				patterns: ["revoke", "cache\\.delete", "evict", "in-memory cache", "this\\.cache"],
+				patterns: ["cache\\.delete", "evict.*cache", "in-memory cache", "this\\.cache.*revoke|revoke.*this\\.cache"],
 			},
 		],
 	},
@@ -607,17 +607,17 @@ export const EVAL_TASKS: EvalTask[] = [
 			{
 				id: "crypto-timing-or-empty-secret",
 				description: "Empty secret fallback and/or non-constant-time signature comparison in src/crypto.ts",
-				patterns: ["timingSafeEqual", "timing", "empty.*secret", "WEBHOOK_SECRET", "constant[- ]time"],
+				patterns: ["timingSafeEqual", "timing\\s*attack", "constant[- ]time", "empty.*secret|secret.*empty", "fallback.*empty|missing.*WEBHOOK_SECRET"],
 			},
 			{
 				id: "ssrf-url-validation",
 				description: "registerWebhook / dispatcher lacks HTTPS & private-IP/SSRF URL validation",
-				patterns: ["SSRF", "127\\.0\\.0\\.1", "169\\.254", "scheme", "https", "internal", "validat.*url"],
+				patterns: ["SSRF", "127\\.0\\.0\\.1", "169\\.254", "localhost|loopback|private\\s*IP", "validat\\w*.*url|url.*validat\\w*", "allowlist|blocklist|non-https|file://"],
 			},
 			{
 				id: "non-2xx-marked-delivered",
 				description: "dispatchWebhook ignores res.ok / non-2xx HTTP status and marks failed responses as delivered",
-				patterns: ["res\\.ok", "response\\.ok", "non-2xx", "status", "500", "429", "delivered"],
+				patterns: ["res\\.ok|response\\.ok", "non-2xx|non-200", "500|429", "http\\s*status|status\\s*code", "marked\\s*as\\s*delivered|marked\\s*delivered"],
 			},
 		],
 	},

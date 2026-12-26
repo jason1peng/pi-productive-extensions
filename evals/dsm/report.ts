@@ -27,6 +27,10 @@ function deltaPct(base: number, cand: number, lowerIsBetter = false): string {
 	return ` (${sign}${diff.toFixed(0)}%${tag})`;
 }
 
+function escCell(s: string): string {
+	return s.replace(/\r?\n/g, " ").replace(/\|/g, "\\|").trim();
+}
+
 export function formatRunReport(run: EvalRunArtifact): string {
 	const s = run.summary;
 	const lines: string[] = [
@@ -58,13 +62,15 @@ export function formatRunReport(run: EvalRunArtifact): string {
 	];
 
 	for (const [phase, b] of Object.entries(s.byPhase)) {
-		lines.push(`| ${phase} | ${b.passed}/${b.trials} (${pct(b.passRate)}) | ${sec(b.medianDurationMs)} | ${tokens(b.totalTokens)} | ${usd(b.totalCostUsd)} |`);
+		const scored = b.trials - (b.infraErrors ?? 0);
+		const infraSuffix = b.infraErrors ? `, ${b.infraErrors} infra err` : "";
+		lines.push(`| ${phase} | ${b.passed}/${scored} (${pct(b.passRate)})${infraSuffix} | ${sec(b.medianDurationMs)} | ${tokens(b.totalTokens)} | ${usd(b.totalCostUsd)} |`);
 	}
 
 	lines.push("", "## Trials", "", "| Task | Phase | Rep | Status | Time | Tokens | Cost | Notes |", "|---|---|---|---|---|---|---|---|");
 	for (const t of run.trials) {
 		const status = t.infraError ? "INFRA_ERR" : t.score.passed ? "PASS" : "FAIL";
-		const note = (t.infraError ?? t.score.reason).replace(/\|/g, "\\|");
+		const note = escCell(t.infraError ?? t.score.reason);
 		lines.push(`| ${t.taskId} | ${t.phase} | ${t.rep} | ${status} | ${sec(t.durationMs)} | ${tokens(t.usage.totalTokens)} | ${usd(t.usage.costUsd)} | ${note} |`);
 	}
 
@@ -96,7 +102,10 @@ export function formatCompareReport(runA: EvalRunArtifact, runB: EvalRunArtifact
 			"|---|---|---|---|---|---|---|",
 		);
 		for (const item of judge.items) {
-			lines.push(`| ${item.taskId} | ${item.phase} | ${item.rep} | ${item.forwardWinner} | ${item.swappedWinner} | **${item.finalWinner}** | ${item.forwardReason.replace(/\|/g, "\\|")} |`);
+			const rationale = item.forwardWinner !== item.swappedWinner
+				? `AB: ${item.forwardReason} / BA: ${item.swappedReason}`
+				: item.forwardReason;
+			lines.push(`| ${item.taskId} | ${item.phase} | ${item.rep} | ${item.forwardWinner} | ${item.swappedWinner} | **${item.finalWinner}** | ${escCell(rationale)} |`);
 		}
 	}
 

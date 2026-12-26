@@ -2,10 +2,11 @@ import * as assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { deriveMarkdownReportPath, parsePositiveNumber } from "../cli.ts";
 import { extractFindingPatterns, martianPrToEvalTask } from "../import-martian.ts";
 import { judgeRunPair, parseJudgeJson, resolvePositionSwappedWinner } from "../judge.ts";
 import { formatCompareReport, formatRunReport } from "../report.ts";
-import { buildPhaseLaunches, emptyUsage, parsePiJsonl, summarizeTrials } from "../runner.ts";
+import { buildPhaseLaunches, DSM_EXT_DIR, emptyUsage, parsePiJsonl, renderE2ePrompt, summarizeTrials } from "../runner.ts";
 import { extractVerdict, mergeReviewVerdicts, scoreTrial } from "../scorers.ts";
 import { EVAL_TASKS, getTaskById, selectTasks } from "../tasks.ts";
 import type { EvalRunArtifact, LaunchExecution, RunConfig, TrialResult } from "../types.ts";
@@ -103,13 +104,22 @@ await test("parsePiJsonl aggregates multi-turn usage and detects DSM DONE", () =
 	assert.equal(parsed.dsmDone, true);
 });
 
-await test("extractVerdict and mergeReviewVerdicts follow DSM semantics", () => {
+await test("extractVerdict and mergeReviewVerdicts follow DSM semantics and ignore templates/code blocks", () => {
 	assert.equal(extractVerdict("RESULT: FAIL\n\n## Summary\nBug found", "VERIFY"), "FAIL");
+	assert.equal(extractVerdict("**RESULT:** FAIL\n", "VERIFY"), "FAIL");
+	assert.equal(extractVerdict("`RESULT: PASS_WITH_NON_BLOCKING_NOTES`\n", "REVIEW"), "PASS");
 	assert.equal(extractVerdict("Verdict: **PASS**", "VERIFY"), "PASS");
-	assert.equal(extractVerdict("RESULT: PASS_WITH_NON_BLOCKING_NOTES\n", "REVIEW"), "PASS");
-	assert.equal(extractVerdict("RESULT: FAIL\n", "REVIEW"), "FAIL");
+	// Template echoes and fenced code blocks must NOT match
+	assert.equal(extractVerdict("Contract says:\n```md\nRESULT: PASS\n```\nRESULT: PASS|FAIL\nActual:\nRESULT: FAIL\n", "VERIFY"), "FAIL");
+	assert.equal(extractVerdict("RESULT: PASS|FAIL\n", "VERIFY"), undefined);
+	// Conservative parallel merge (order-independent)
 	assert.equal(mergeReviewVerdicts(["PASS", "FAIL"]), "FAIL");
 	assert.equal(mergeReviewVerdicts(["PASS", "PASS"]), "PASS");
+	assert.equal(mergeReviewVerdicts(["PASS", undefined]), "INCONCLUSIVE");
+	assert.equal(mergeReviewVerdicts([undefined, "PASS"]), "INCONCLUSIVE");
+	assert.equal(mergeReviewVerdicts(["PASS", "INCONCLUSIVE"]), "INCONCLUSIVE");
+	assert.equal(mergeReviewVerdicts(["INCONCLUSIVE", "PASS"]), "INCONCLUSIVE");
+	assert.equal(mergeReviewVerdicts([undefined, undefined]), undefined);
 });
 
 await test("provisionWorkspace creates isolated git repo, gh stub, and cleans up", () => {
@@ -307,6 +317,81 @@ await test("martianPrToEvalTask converts Critical/High comments to blocking find
 	);
 	assert.equal(cleanTask.expectedVerdict, "PASS");
 	assert.equal(cleanTask.isCleanDecoy, true);
+});
+
+await test("renderE2ePrompt substitutes {{task}} and {{artifactDir}} in real deliver.md", () => {
+	const deliverMd = fs.readFileSync(path.join(DSM_EXT_DIR, "prompts", "deliver.md"), "utf8");
+	const rendered = renderE2ePrompt(deliverMd, "Implement TaskScheduler", "/tmp/isolated-artifacts");
+	assert.ok(rendered.includes("Implement TaskScheduler"));
+	assert.ok(rendered.includes("/tmp/isolated-artifacts"));
+	assert.equal(rendered.includes("{{task}}"), false);
+	assert.equal(rendered.includes("{{artifactDir}}"), false);
+});
+
+await test("summarizeTrials excludes infraErrors consistently in overall and byPhase passRate", () => {
+	const trials: TrialResult[] = [
+		{
+			taskId: "t1",
+			phase: "REVIEW",
+			rep: 1,
+			durationMs: 1000,
+			usage: { ...emptyUsage(), totalTokens: 100, costUsd: 0.001 },
+			launches: [],
+			judgePayload: "",
+			score: { passed: true, reason: "ok" },
+		},
+		{
+			taskId: "t2",
+			phase: "REVIEW",
+			rep: 1,
+			durationMs: 180_000,
+			usage: { ...emptyUsage(), totalTokens: 50, costUsd: 0.0005 },
+			launches: [],
+			judgePayload: "",
+			score: { passed: false, reason: "timeout" },
+			infraError: "Launch 0 timed out",
+		},
+	];
+	const summary = summarizeTrials(trials);
+	assert.equal(summary.passRate, 1);
+	assert.equal(summary.byPhase.REVIEW.infraErrors, 1);
+	assert.equal(summary.byPhase.REVIEW.passRate, 1);
+});
+
+await test("scoreTrial defect recall rejects naive README/prompt echo", () => {
+	const task = getTaskById("review-cross-file-pr")!;
+	const ws = provisionWorkspace({ task, phaseLaunches: buildPhaseLaunches(dummyConfig) });
+	try {
+		const echoScore = scoreTrial({
+			task,
+			repoDir: ws.repoDir,
+			prLogPath: ws.prLogPath,
+			launches: [
+				makeLaunch({
+					index: 0,
+					artifactText: "RESULT: FAIL\nThe webhook subsystem registers external HTTPS targets, signs with WEBHOOK_SECRET, and marks delivered.",
+				}),
+			],
+		});
+		assert.equal(echoScore.passed, false);
+		assert.equal(echoScore.recall, 0);
+	} finally {
+		ws.cleanup();
+	}
+});
+
+await test("CLI helpers validate numeric flags and avoid overwriting non-.json outputs", () => {
+	assert.equal(parsePositiveNumber("3", "reps", 1, true), 3);
+	assert.equal(parsePositiveNumber("0.5", "max-cost", 1, false), 0.5);
+	assert.throws(() => parsePositiveNumber("abc", "reps", 1, true));
+	assert.throws(() => parsePositiveNumber("0", "concurrency", 2, true));
+	assert.throws(() => parsePositiveNumber("1.5", "reps", 1, true));
+	assert.equal(deriveMarkdownReportPath("/tmp/run.json"), "/tmp/run.md");
+	assert.equal(deriveMarkdownReportPath("/tmp/run-output"), "/tmp/run-output.md");
+	assert.deepEqual(
+		parseJudgeJson('Note {ignored} -> {"winner":"A","reason":"Better structure"} tail {x}'),
+		{ winner: "A", reason: "Better structure" },
+	);
 });
 
 console.log("All eval-harness tests passed.");

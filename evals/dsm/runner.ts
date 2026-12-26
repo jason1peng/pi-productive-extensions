@@ -151,6 +151,7 @@ export async function runPiCommand(options: {
 	cwd: string;
 	agentDir: string;
 	binDir?: string;
+	extraEnv?: Record<string, string>;
 	model: string;
 	thinking?: ThinkingLevel;
 	prompt: string;
@@ -191,13 +192,19 @@ export async function runPiCommand(options: {
 	for (const ext of options.extensions ?? []) {
 		args.push("-e", ext);
 	}
-	args.push(options.prompt);
+	args.push("--", options.prompt);
 
-	const env: Record<string, string | undefined> = {
-		...process.env,
-		PI_CODING_AGENT_DIR: options.agentDir,
-		PATH: options.binDir ? `${options.binDir}:${process.env.PATH ?? ""}` : process.env.PATH,
-	};
+	// Strip host PI_DELIVERY_* variables so host profile/artifact settings never leak into evals
+	const env: Record<string, string | undefined> = {};
+	for (const [k, v] of Object.entries(process.env)) {
+		if (k.startsWith("PI_DELIVERY_")) continue;
+		env[k] = v;
+	}
+	env.PI_CODING_AGENT_DIR = options.agentDir;
+	env.PATH = options.binDir ? `${options.binDir}:${process.env.PATH ?? ""}` : process.env.PATH;
+	if (options.extraEnv) {
+		Object.assign(env, options.extraEnv);
+	}
 
 	const startedAt = Date.now();
 	return await new Promise((resolve) => {
@@ -210,6 +217,7 @@ export async function runPiCommand(options: {
 		let stdout = "";
 		let stderr = "";
 		let timedOut = false;
+		let killTimer: ReturnType<typeof setTimeout> | undefined;
 
 		child.stdout.on("data", (chunk: Buffer) => {
 			stdout += chunk.toString("utf8");
@@ -221,11 +229,13 @@ export async function runPiCommand(options: {
 		const timer = setTimeout(() => {
 			timedOut = true;
 			child.kill("SIGTERM");
-			setTimeout(() => child.kill("SIGKILL"), 3000).unref();
+			killTimer = setTimeout(() => child.kill("SIGKILL"), 3000);
+			killTimer.unref();
 		}, options.timeoutMs);
 
 		child.on("close", (code) => {
 			clearTimeout(timer);
+			if (killTimer) clearTimeout(killTimer);
 			const durationMs = Date.now() - startedAt;
 			const parsed = parsePiJsonl(stdout);
 			resolve({
@@ -240,6 +250,7 @@ export async function runPiCommand(options: {
 
 		child.on("error", (err) => {
 			clearTimeout(timer);
+			if (killTimer) clearTimeout(killTimer);
 			const durationMs = Date.now() - startedAt;
 			resolve({
 				exitCode: 1,
@@ -251,6 +262,29 @@ export async function runPiCommand(options: {
 			});
 		});
 	});
+}
+
+export function renderE2ePrompt(deliverTemplate: string, taskPrompt: string, artifactDir: string): string {
+	const rendered = deliverTemplate
+		.replace(/\{\{\s*task\s*\}\}/g, () => taskPrompt)
+		.replace(/\{\{\s*artifactDir\s*\}\}/g, () => artifactDir);
+	if (/\{\{\s*(?:task|artifactDir)\s*\}\}/.test(rendered)) {
+		throw new Error("E2E deliver prompt still contains unresolved placeholders.");
+	}
+	return rendered;
+}
+
+function findFileRecursive(rootDir: string, fileName: string): string | undefined {
+	if (!fs.existsSync(rootDir)) return undefined;
+	for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+		const full = path.join(rootDir, entry.name);
+		if (entry.isFile() && entry.name === fileName) return full;
+		if (entry.isDirectory()) {
+			const found = findFileRecursive(full, fileName);
+			if (found) return found;
+		}
+	}
+	return undefined;
 }
 
 function stripFrontmatter(markdown: string): string {
@@ -321,7 +355,9 @@ export async function runTrial(options: {
 	try {
 		if (task.phase === "E2E") {
 			const deliverTemplate = stripFrontmatter(readCandidateFile(config.promptsDir, path.join("prompts", "deliver.md")));
-			const prompt = deliverTemplate.replace(/\$@/g, task.prompt);
+			const isolatedArtifactRoot = path.join(ws.rootDir, "delivery-artifacts");
+			fs.mkdirSync(isolatedArtifactRoot, { recursive: true });
+			const prompt = renderE2ePrompt(deliverTemplate, task.prompt, isolatedArtifactRoot);
 			const dsmExt = path.join(DSM_EXT_DIR, "index.ts");
 			const subagentsExt = resolvePiSubagentsExtension();
 
@@ -329,6 +365,7 @@ export async function runTrial(options: {
 				cwd: ws.repoDir,
 				agentDir: ws.agentDir,
 				binDir: ws.binDir,
+				extraEnv: { PI_DELIVERY_ARTIFACT_ROOT: isolatedArtifactRoot },
 				model: config.defaultModel,
 				thinking: config.thinking,
 				prompt,
@@ -336,11 +373,10 @@ export async function runTrial(options: {
 				timeoutMs: config.timeoutSec * 1000,
 			});
 
-			const deliveryDir = path.join(ws.repoDir, ".delivery");
-			const retroPath = path.join(deliveryDir, "05-retro.md");
-			const retroText = fs.existsSync(retroPath) ? fs.readFileSync(retroPath, "utf8") : "";
+			const retroPath = findFileRecursive(isolatedArtifactRoot, "05-retro.md");
+			const retroText = retroPath && fs.existsSync(retroPath) ? fs.readFileSync(retroPath, "utf8") : "";
 			const adaptiveRetroUsed = /auto-retro|clean first-pass/i.test(retroText);
-			const dsmDone = res.parsed.dsmDone || fs.existsSync(retroPath);
+			const dsmDone = res.parsed.dsmDone;
 
 			const launch: LaunchExecution = {
 				index: 0,
@@ -351,21 +387,31 @@ export async function runTrial(options: {
 				exitCode: res.exitCode,
 				timedOut: res.timedOut,
 				usage: res.parsed.usage,
-				artifactPath: fs.existsSync(retroPath) ? retroPath : undefined,
+				artifactPath: retroPath,
 				artifactText: retroText,
 				finalAssistantText: res.parsed.finalAssistantText,
-				error: res.exitCode !== 0 ? res.stderr.slice(0, 1000) : undefined,
+				error: res.exitCode !== 0 ? res.stderr.slice(0, 1000) : res.parsed.apiError,
 			};
 
+			const infraError = res.timedOut
+				? `Timed out after ${config.timeoutSec}s`
+				: res.exitCode !== 0
+					? `Pi exited with code ${res.exitCode}`
+					: res.parsed.apiError
+						? `API error: ${res.parsed.apiError}`
+						: undefined;
+
 			const judgePayload = getGitDiff(ws.repoDir, "main") || res.parsed.finalAssistantText;
-			const score = scoreTrial({
-				task,
-				repoDir: ws.repoDir,
-				prLogPath: ws.prLogPath,
-				launches: [launch],
-				dsmDone,
-				adaptiveRetroUsed,
-			});
+			const score = infraError
+				? { passed: false, reason: infraError }
+				: scoreTrial({
+					task,
+					repoDir: ws.repoDir,
+					prLogPath: ws.prLogPath,
+					launches: [launch],
+					dsmDone,
+					adaptiveRetroUsed,
+				});
 
 			return {
 				taskId: task.id,
@@ -376,7 +422,7 @@ export async function runTrial(options: {
 				launches: [launch],
 				judgePayload,
 				score,
-				infraError: res.timedOut ? `Timed out after ${config.timeoutSec}s` : res.exitCode !== 0 ? `Pi exited with code ${res.exitCode}` : undefined,
+				infraError,
 			};
 		}
 
@@ -453,13 +499,22 @@ export async function runTrial(options: {
 		const executedLaunches = await Promise.all(launchPromises);
 		const totalUsage = sumUsage(executedLaunches.map((l) => l.usage));
 		const failedLaunch = executedLaunches.find((l) => l.timedOut || l.exitCode !== 0 || Boolean(l.error));
+		const infraError = failedLaunch
+			? failedLaunch.timedOut
+				? `Launch ${failedLaunch.index} timed out after ${config.timeoutSec}s`
+				: failedLaunch.exitCode !== 0
+					? `Launch ${failedLaunch.index} exited with code ${failedLaunch.exitCode}`
+					: `Launch ${failedLaunch.index} API error: ${failedLaunch.error}`
+			: undefined;
 
-		const score = scoreTrial({
-			task,
-			repoDir: ws.repoDir,
-			prLogPath: ws.prLogPath,
-			launches: executedLaunches,
-		});
+		const score = infraError
+			? { passed: false, reason: infraError }
+			: scoreTrial({
+				task,
+				repoDir: ws.repoDir,
+				prLogPath: ws.prLogPath,
+				launches: executedLaunches,
+			});
 
 		const judgePayload = task.phase === "IMPLEMENT"
 			? getGitDiff(ws.repoDir, "main")
@@ -476,13 +531,7 @@ export async function runTrial(options: {
 			launches: executedLaunches,
 			judgePayload,
 			score,
-			infraError: failedLaunch
-				? failedLaunch.timedOut
-					? `Launch ${failedLaunch.index} timed out after ${config.timeoutSec}s`
-					: failedLaunch.exitCode !== 0
-						? `Launch ${failedLaunch.index} exited with code ${failedLaunch.exitCode}`
-						: `Launch ${failedLaunch.index} API error: ${failedLaunch.error}`
-				: undefined,
+			infraError,
 		};
 	} finally {
 		ws.cleanup();
@@ -519,6 +568,7 @@ export function summarizeTrials(trials: TrialResult[]): RunSummary {
 	for (const trial of trials) {
 		const bucket = (byPhase[trial.phase] ??= {
 			trials: 0,
+			infraErrors: 0,
 			passed: 0,
 			passRate: 0,
 			medianDurationMs: 0,
@@ -526,13 +576,15 @@ export function summarizeTrials(trials: TrialResult[]): RunSummary {
 			totalCostUsd: 0,
 		});
 		bucket.trials += 1;
-		if (!trial.infraError && trial.score.passed) bucket.passed += 1;
+		if (trial.infraError) bucket.infraErrors += 1;
+		else if (trial.score.passed) bucket.passed += 1;
 		bucket.totalTokens += trial.usage.totalTokens;
 		bucket.totalCostUsd += trial.usage.costUsd;
 	}
 	for (const [phase, bucket] of Object.entries(byPhase)) {
+		const phaseScored = bucket.trials - bucket.infraErrors;
 		const phaseDurations = trials.filter((t) => t.phase === phase && !t.infraError).map((t) => t.durationMs);
-		bucket.passRate = bucket.trials > 0 ? bucket.passed / bucket.trials : 0;
+		bucket.passRate = phaseScored > 0 ? bucket.passed / phaseScored : 0;
 		bucket.medianDurationMs = percentile(phaseDurations, 50);
 	}
 

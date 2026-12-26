@@ -6,8 +6,10 @@ export type TaskPhase = Exclude<RunnablePhase, "RETRO"> | "E2E";
 export interface ExpectedFinding {
 	id: string;
 	description: string;
-	/** At least one regex pattern in this group must match the artifact (case-insensitive). */
+	/** Regex patterns matched case-insensitively against the artifact text. */
 	patterns: string[];
+	/** Minimum distinct patterns that must match (default 1). */
+	minPatternMatches?: number;
 }
 
 export interface EvalTask {
@@ -153,6 +155,7 @@ export interface RunSummary {
 	totalCostUsd: number;
 	byPhase: Record<string, {
 		trials: number;
+		infraErrors: number;
 		passed: number;
 		passRate: number;
 		medianDurationMs: number;

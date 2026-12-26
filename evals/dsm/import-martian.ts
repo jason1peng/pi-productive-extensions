@@ -26,6 +26,10 @@ const STOPWORDS = new Set([
 	"also", "such", "than", "then", "them", "they", "their", "there", "these", "those", "here", "where",
 	"code", "file", "line", "method", "function", "value", "values", "error", "errors", "issue", "issues",
 	"check", "checks", "handle", "handles", "handling", "ensure", "proper", "properly", "without", "because",
+	"state", "index", "array", "return", "returns", "false", "empty", "catch", "throw", "async", "await",
+	"event", "events", "field", "fields", "token", "tokens", "input", "output", "string", "number", "object",
+	"request", "requests", "response", "result", "results", "update", "updates", "change", "changes", "before",
+	"after", "under", "about", "while", "since", "still", "every", "other", "first", "second", "third", "which",
 ]);
 
 /**
@@ -80,11 +84,15 @@ export function martianPrToEvalTask(entry: MartianPrEntry, diffText: string, prB
 
 	const blockingComments = entry.comments.filter((c) => c.severity === "Critical" || c.severity === "High");
 	const expectedVerdict = blockingComments.length > 0 ? "FAIL" : "PASS";
-	const expectedFindings: ExpectedFinding[] = blockingComments.map((c, idx) => ({
-		id: `${c.category || "defect"}-${idx + 1}`,
-		description: `[${c.severity}/${c.category}] ${c.comment}`,
-		patterns: extractFindingPatterns(c.comment, c.category),
-	}));
+	const expectedFindings: ExpectedFinding[] = blockingComments.map((c, idx) => {
+		const patterns = extractFindingPatterns(c.comment, c.category);
+		return {
+			id: `${c.category || "defect"}-${idx + 1}`,
+			description: `[${c.severity}/${c.category}] ${c.comment}`,
+			patterns,
+			minPatternMatches: patterns.length >= 2 ? 2 : 1,
+		};
+	});
 
 	return {
 		id: `martian-${slug}`,

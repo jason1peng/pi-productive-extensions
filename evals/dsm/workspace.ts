@@ -16,17 +16,23 @@ export interface ProvisionedWorkspace {
 }
 
 function runGit(cwd: string, args: string[]): string {
+	const cleanEnv: Record<string, string | undefined> = {
+		...process.env,
+		GIT_AUTHOR_NAME: "DSM Eval",
+		GIT_AUTHOR_EMAIL: "eval@dsm.local",
+		GIT_COMMITTER_NAME: "DSM Eval",
+		GIT_COMMITTER_EMAIL: "eval@dsm.local",
+		GIT_CONFIG_NOSYSTEM: "1",
+		GIT_CONFIG_GLOBAL: "/dev/null",
+	};
+	delete cleanEnv.GIT_DIR;
+	delete cleanEnv.GIT_WORK_TREE;
+	delete cleanEnv.GIT_INDEX_FILE;
 	return execFileSync("git", args, {
 		cwd,
 		encoding: "utf8",
 		stdio: ["ignore", "pipe", "pipe"],
-		env: {
-			...process.env,
-			GIT_AUTHOR_NAME: "DSM Eval",
-			GIT_AUTHOR_EMAIL: "eval@dsm.local",
-			GIT_COMMITTER_NAME: "DSM Eval",
-			GIT_COMMITTER_EMAIL: "eval@dsm.local",
-		},
+		env: cleanEnv,
 	}).trim();
 }
 
@@ -142,8 +148,11 @@ exit 1
 		"utf8",
 	);
 
-	// Optional candidate prompt overrides (copies phases/*.md into isolated userConfigDir)
+	// Optional candidate prompt overrides (copies phases/*.md and agents/*.md into isolated userConfigDir)
 	if (options.promptsDir) {
+		if (!fs.existsSync(options.promptsDir)) {
+			throw new Error(`--prompts-dir does not exist: ${options.promptsDir}`);
+		}
 		const candidatePhasesDir = fs.existsSync(path.join(options.promptsDir, "phases"))
 			? path.join(options.promptsDir, "phases")
 			: options.promptsDir;
@@ -152,6 +161,16 @@ exit 1
 		for (const file of fs.readdirSync(candidatePhasesDir)) {
 			if (file.endsWith(".md")) {
 				fs.copyFileSync(path.join(candidatePhasesDir, file), path.join(destPhasesDir, file));
+			}
+		}
+		const candidateAgentsDir = path.join(options.promptsDir, "agents");
+		if (fs.existsSync(candidateAgentsDir)) {
+			const destAgentsDir = path.join(dsmUserDir, "agents");
+			fs.mkdirSync(destAgentsDir, { recursive: true });
+			for (const file of fs.readdirSync(candidateAgentsDir)) {
+				if (file.endsWith(".md")) {
+					fs.copyFileSync(path.join(candidateAgentsDir, file), path.join(destAgentsDir, file));
+				}
 			}
 		}
 	}

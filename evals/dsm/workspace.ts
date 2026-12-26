@@ -61,38 +61,45 @@ export function provisionWorkspace(options: {
 	hostAgentDir?: string;
 }): ProvisionedWorkspace {
 	const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsm-eval-${options.task.id}-`));
+	const isE2e = options.task.phase === "E2E";
+	const primaryDir = isE2e ? path.join(rootDir, "primary") : path.join(rootDir, "repo");
 	const repoDir = path.join(rootDir, "repo");
 	const originDir = path.join(rootDir, "origin.git");
 	const agentDir = path.join(rootDir, "pi-agent");
 	const binDir = path.join(rootDir, "bin");
 	const prLogPath = path.join(rootDir, "gh-pr-log.jsonl");
 
-	fs.mkdirSync(repoDir, { recursive: true });
+	fs.mkdirSync(primaryDir, { recursive: true });
 	fs.mkdirSync(originDir, { recursive: true });
 	fs.mkdirSync(agentDir, { recursive: true });
 	fs.mkdirSync(binDir, { recursive: true });
 
 	// 1. Bare local origin + git repo on branch `main`
 	runGit(originDir, ["init", "--bare", "-b", "main"]);
-	runGit(repoDir, ["init", "-b", "main"]);
-	runGit(repoDir, ["config", "user.name", "DSM Eval"]);
-	runGit(repoDir, ["config", "user.email", "eval@dsm.local"]);
-	runGit(repoDir, ["remote", "add", "origin", originDir]);
+	runGit(primaryDir, ["init", "-b", "main"]);
+	runGit(primaryDir, ["config", "user.name", "DSM Eval"]);
+	runGit(primaryDir, ["config", "user.email", "eval@dsm.local"]);
+	runGit(primaryDir, ["remote", "add", "origin", originDir]);
 
-	writeFiles(repoDir, options.task.baseFiles);
-	runGit(repoDir, ["add", "-A"]);
-	runGit(repoDir, ["commit", "-m", "chore: initial fixture"]);
-	runGit(repoDir, ["push", "-u", "origin", "main"]);
+	writeFiles(primaryDir, options.task.baseFiles);
+	runGit(primaryDir, ["add", "-A"]);
+	runGit(primaryDir, ["commit", "-m", "chore: initial fixture"]);
+	runGit(primaryDir, ["push", "-u", "origin", "main"]);
 
-	// 2. Optional candidate feature branch for VERIFY / REVIEW / CLOSE tasks
-	if (options.task.candidateFiles && Object.keys(options.task.candidateFiles).length > 0) {
+	// 2. For E2E, create a linked git worktree (DSM PPE-005 refuses deliveries on the main working tree).
+	//    For phase tasks, check out `feat/eval-task` directly in `repoDir`.
+	if (isE2e) {
+		runGit(primaryDir, ["worktree", "add", "-b", "feat/eval-task", repoDir, "main"]);
+		runGit(repoDir, ["config", "user.name", "DSM Eval"]);
+		runGit(repoDir, ["config", "user.email", "eval@dsm.local"]);
+	} else if (options.task.candidateFiles && Object.keys(options.task.candidateFiles).length > 0) {
 		runGit(repoDir, ["checkout", "-b", "feat/eval-task"]);
 		writeFiles(repoDir, options.task.candidateFiles);
 		if (options.task.commitCandidate !== false) {
 			runGit(repoDir, ["add", "-A"]);
 			runGit(repoDir, ["commit", "-m", `feat: ${options.task.id}`]);
 		}
-	} else if (options.task.phase === "IMPLEMENT" || options.task.phase === "E2E") {
+	} else if (options.task.phase === "IMPLEMENT") {
 		runGit(repoDir, ["checkout", "-b", "feat/eval-task"]);
 	}
 

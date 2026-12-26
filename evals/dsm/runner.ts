@@ -13,6 +13,8 @@ import {
 import { PHASE_CONTRACTS } from "../../extensions/delivery-state-machine/phase-contract.ts";
 import { scoreTrial } from "./scorers.ts";
 import type {
+	E2eJourneyMetrics,
+	E2ePhaseMetric,
 	EvalRunArtifact,
 	EvalTask,
 	LaunchExecution,
@@ -288,6 +290,146 @@ export function renderE2ePrompt(deliverTemplate: string, taskPrompt: string, art
 	return rendered;
 }
 
+interface RawUsageTotals {
+	input?: number;
+	output?: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+	totalTokens?: number;
+	cost?: number | { total?: number };
+}
+
+function readCost(cost: RawUsageTotals["cost"]): number {
+	if (typeof cost === "number") return Number.isFinite(cost) ? cost : 0;
+	if (cost && typeof cost === "object" && typeof cost.total === "number") return Number.isFinite(cost.total) ? cost.total : 0;
+	return 0;
+}
+
+/**
+ * Parses DSM's `delivery-report.json` (Schema v2) into structured E2E journey metrics
+ * covering per-phase timing, child+outer token/cost breakdown, repair rounds, and adaptive retro.
+ */
+export function parseDeliveryReportMetrics(report: Record<string, unknown>, outerUsage: TelemetryUsage): E2eJourneyMetrics {
+	const finalPhase = String(report.phase ?? report.status ?? "UNKNOWN");
+	const rawSteps = Array.isArray(report.steps) ? (report.steps as Array<Record<string, unknown>>) : [];
+	const acceptedRisks = Array.isArray(report.acceptedRisks) ? report.acceptedRisks : [];
+	const history = Array.isArray(report.history) ? (report.history as Array<Record<string, unknown>>) : [];
+
+	const byPhase = new Map<string, {
+		attempts: Set<number>;
+		childLaunches: number;
+		verdicts: string[];
+		durationMs: number;
+		tokens: number;
+		costUsd: number;
+		autoCompleted: boolean;
+	}>();
+
+	let childTokensSum = 0;
+	let childCostSum = 0;
+	let adaptiveRetroUsed = false;
+
+	for (const step of rawSteps) {
+		const phase = String(step.phase ?? "UNKNOWN");
+		const attempt = Number(step.attempt ?? 1) || 1;
+		const hasParallelChildren = rawSteps.some(
+			(s) => String(s.phase ?? "") === phase && (Number(s.attempt ?? 1) || 1) === attempt && typeof s.childIndex === "number",
+		);
+		const isAggregate = hasParallelChildren && typeof step.childIndex !== "number";
+		const isChild = !isAggregate;
+		const isAuto = step.agent === "auto";
+		if (phase === "RETRO" && isAuto) adaptiveRetroUsed = true;
+
+		const bucket = byPhase.get(phase) ?? {
+			attempts: new Set<number>(),
+			childLaunches: 0,
+			verdicts: [],
+			durationMs: 0,
+			tokens: 0,
+			costUsd: 0,
+			autoCompleted: false,
+		};
+		bucket.attempts.add(attempt);
+		if (isAuto) bucket.autoCompleted = true;
+		if (isChild && !isAuto) bucket.childLaunches += 1;
+		if (isChild && typeof step.verdict === "string" && step.verdict) {
+			bucket.verdicts.push(step.verdict);
+		}
+		const startedAt = Number(step.startedAt ?? 0);
+		const endedAt = Number(step.endedAt ?? 0);
+		if (startedAt > 0 && endedAt >= startedAt && isChild) {
+			bucket.durationMs += endedAt - startedAt;
+		}
+		const delta = step.usageDelta as RawUsageTotals | undefined;
+		if (delta && typeof delta === "object" && isChild) {
+			const tok = Number(delta.totalTokens ?? 0) || 0;
+			const cost = readCost(delta.cost);
+			bucket.tokens += tok;
+			bucket.costUsd += cost;
+			childTokensSum += tok;
+			childCostSum += cost;
+		}
+		byPhase.set(phase, bucket);
+	}
+
+	const phaseOrder = ["IMPLEMENT", "VERIFY", "REVIEW", "CLOSE", "RETRO"];
+	const phases: E2ePhaseMetric[] = [];
+	for (const p of [...phaseOrder, ...[...byPhase.keys()].filter((k) => !phaseOrder.includes(k))]) {
+		const b = byPhase.get(p);
+		if (!b) continue;
+		phases.push({
+			phase: p,
+			attempts: b.attempts.size,
+			childLaunches: b.childLaunches,
+			verdicts: b.verdicts,
+			durationMs: b.durationMs,
+			tokens: b.tokens,
+			costUsd: b.costUsd,
+			...(b.autoCompleted ? { autoCompleted: true } : {}),
+		});
+	}
+
+	const implAttempts = byPhase.get("IMPLEMENT")?.attempts.size ?? 0;
+	const verifyAttempts = byPhase.get("VERIFY")?.attempts.size ?? 0;
+	const reviewAttempts = byPhase.get("REVIEW")?.attempts.size ?? 0;
+	const repairRounds = Math.max(0, implAttempts - 1);
+	const escalatedToDecision =
+		finalPhase === "WAITING_DECISION" ||
+		Boolean(report.pendingIssue) ||
+		history.some((h) => String(h.to ?? h.phase ?? "") === "WAITING_DECISION");
+
+	const usageObj = (report.usage && typeof report.usage === "object" ? report.usage : {}) as Record<string, unknown>;
+	const phaseStepsTotal = usageObj.phaseStepsTotal as RawUsageTotals | undefined;
+	const parentOverhead = usageObj.parentOverhead as RawUsageTotals | undefined;
+	const deliveryTotal = usageObj.deliveryTotal as RawUsageTotals | undefined;
+
+	const childTokens = Number(phaseStepsTotal?.totalTokens ?? childTokensSum) || childTokensSum;
+	const childCostUsd = readCost(phaseStepsTotal?.cost) || childCostSum;
+	const outerTokens = Number(parentOverhead?.totalTokens ?? outerUsage.totalTokens) || outerUsage.totalTokens;
+	const outerCostUsd = readCost(parentOverhead?.cost) || outerUsage.costUsd;
+	const totalDeliveryTokens = Number(deliveryTotal?.totalTokens ?? 0) || (outerTokens + childTokens);
+	const totalDeliveryCostUsd = readCost(deliveryTotal?.cost) || (outerCostUsd + childCostUsd);
+
+	return {
+		finalPhase,
+		totalSteps: rawSteps.length,
+		repairRounds,
+		verifyAttempts,
+		reviewAttempts,
+		adaptiveRetroUsed,
+		acceptedRisksCount: acceptedRisks.length,
+		escalatedToDecision,
+		usageAttribution: String(usageObj.attribution ?? "unavailable"),
+		outerTokens,
+		outerCostUsd,
+		childTokens,
+		childCostUsd,
+		totalDeliveryTokens,
+		totalDeliveryCostUsd,
+		phases,
+	};
+}
+
 function findFileRecursive(rootDir: string, fileName: string): string | undefined {
 	if (!fs.existsSync(rootDir)) return undefined;
 	for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
@@ -341,15 +483,15 @@ export function buildPhaseLaunches(config: RunConfig): Record<RunnablePhase, Lau
 
 function resolvePiSubagentsExtension(): string {
 	const candidates = [
-		path.join(REPO_ROOT, "node_modules", "pi-subagents", "src", "index.ts"),
-		path.join(REPO_ROOT, "node_modules", "pi-subagents", "index.ts"),
-		path.join(process.env.HOME ?? "", ".pi", "agent", "npm", "node_modules", "pi-subagents", "src", "index.ts"),
+		path.join(process.env.HOME ?? "", ".pi", "agent", "npm", "node_modules", "pi-subagents", "index.js"),
+		path.join(REPO_ROOT, "node_modules", "pi-subagents", "index.js"),
 		path.join(process.env.HOME ?? "", ".pi", "agent", "npm", "node_modules", "pi-subagents", "index.ts"),
+		path.join(REPO_ROOT, "node_modules", "pi-subagents", "index.ts"),
 	];
 	for (const c of candidates) {
 		if (fs.existsSync(c)) return c;
 	}
-	throw new Error("Could not locate pi-subagents extension entry point.");
+	throw new Error("Could not locate pi-subagents extension entry point (index.js / index.ts).");
 }
 
 export async function runTrial(options: {
@@ -387,10 +529,29 @@ export async function runTrial(options: {
 				timeoutMs: config.timeoutSec * 1000,
 			});
 
+			const reportJsonPath = findFileRecursive(isolatedArtifactRoot, "delivery-report.json");
+			let e2eJourney: E2eJourneyMetrics | undefined;
+			if (reportJsonPath && fs.existsSync(reportJsonPath)) {
+				try {
+					const parsedReport = JSON.parse(fs.readFileSync(reportJsonPath, "utf8")) as Record<string, unknown>;
+					e2eJourney = parseDeliveryReportMetrics(parsedReport, res.parsed.usage);
+				} catch {
+					// keep undefined if malformed
+				}
+			}
+
 			const retroPath = findFileRecursive(isolatedArtifactRoot, "05-retro.md");
 			const retroText = retroPath && fs.existsSync(retroPath) ? fs.readFileSync(retroPath, "utf8") : "";
-			const adaptiveRetroUsed = /auto-retro|clean first-pass/i.test(retroText);
-			const dsmDone = res.parsed.dsmDone;
+			const adaptiveRetroUsed = e2eJourney?.adaptiveRetroUsed ?? /auto-retro|clean first-pass/i.test(retroText);
+			const dsmDone = e2eJourney?.finalPhase === "DONE" || res.parsed.dsmDone;
+
+			const totalUsage: TelemetryUsage = e2eJourney
+				? {
+					...res.parsed.usage,
+					totalTokens: e2eJourney.totalDeliveryTokens,
+					costUsd: e2eJourney.totalDeliveryCostUsd,
+				}
+				: res.parsed.usage;
 
 			const launch: LaunchExecution = {
 				index: 0,
@@ -401,7 +562,7 @@ export async function runTrial(options: {
 				exitCode: res.exitCode,
 				timedOut: res.timedOut,
 				usage: res.parsed.usage,
-				artifactPath: retroPath,
+				artifactPath: reportJsonPath ?? retroPath,
 				artifactText: retroText,
 				finalAssistantText: res.parsed.finalAssistantText,
 				error: res.exitCode !== 0 ? res.stderr.slice(0, 1000) : res.parsed.apiError,
@@ -432,10 +593,11 @@ export async function runTrial(options: {
 				phase: task.phase,
 				rep,
 				durationMs: Date.now() - startedAt,
-				usage: res.parsed.usage,
+				usage: totalUsage,
 				launches: [launch],
 				judgePayload,
 				score,
+				e2eJourney,
 				infraError,
 			};
 		}

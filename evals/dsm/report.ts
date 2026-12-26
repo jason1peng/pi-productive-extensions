@@ -74,6 +74,27 @@ export function formatRunReport(run: EvalRunArtifact): string {
 		lines.push(`| ${t.taskId} | ${t.phase} | ${t.rep} | ${status} | ${sec(t.durationMs)} | ${tokens(t.usage.totalTokens)} | ${usd(t.usage.costUsd)} | ${note} |`);
 	}
 
+	const e2eTrials = run.trials.filter((t) => Boolean(t.e2eJourney));
+	if (e2eTrials.length > 0) {
+		lines.push("", "## E2E Delivery Experience");
+		for (const t of e2eTrials) {
+			const j = t.e2eJourney!;
+			lines.push(
+				"",
+				`### \`${t.taskId}\` #${t.rep} — Final: \`${j.finalPhase}\` (${sec(t.durationMs)})`,
+				`- **Friction:** ${j.repairRounds} repair round(s), ${j.verifyAttempts} VERIFY attempt(s), ${j.reviewAttempts} REVIEW attempt(s), adaptive RETRO: **${j.adaptiveRetroUsed ? "yes (auto)" : "no"}**, escalated: **${j.escalatedToDecision ? "yes" : "no"}**`,
+				`- **Cost / Tokens (${j.usageAttribution}):** Total ${tokens(j.totalDeliveryTokens)} (${usd(j.totalDeliveryCostUsd)}) = Outer ${tokens(j.outerTokens)} (${usd(j.outerCostUsd)}) + Children ${tokens(j.childTokens)} (${usd(j.childCostUsd)})`,
+				"",
+				"| Phase | Attempts | Launches | Verdicts | Child Time | Child Tokens | Child Cost |",
+				"|---|---|---|---|---|---|---|",
+			);
+			for (const p of j.phases) {
+				const verdicts = p.autoCompleted ? "DONE (auto)" : p.verdicts.join(", ") || "—";
+				lines.push(`| ${p.phase} | ${p.attempts} | ${p.childLaunches} | ${verdicts} | ${sec(p.durationMs)} | ${tokens(p.tokens)} | ${usd(p.costUsd)} |`);
+			}
+		}
+	}
+
 	return lines.join("\n");
 }
 

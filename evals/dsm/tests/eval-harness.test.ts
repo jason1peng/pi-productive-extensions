@@ -6,7 +6,7 @@ import { deriveMarkdownReportPath, parsePositiveNumber } from "../cli.ts";
 import { extractFindingPatterns, martianPrToEvalTask } from "../import-martian.ts";
 import { judgeRunPair, parseJudgeJson, resolvePositionSwappedWinner } from "../judge.ts";
 import { formatCompareReport, formatRunReport } from "../report.ts";
-import { buildPhaseLaunches, buildPiArgs, DSM_EXT_DIR, emptyUsage, parsePiJsonl, renderE2ePrompt, summarizeTrials } from "../runner.ts";
+import { buildPhaseLaunches, buildPiArgs, DSM_EXT_DIR, emptyUsage, parseDeliveryReportMetrics, parsePiJsonl, renderE2ePrompt, summarizeTrials } from "../runner.ts";
 import { extractVerdict, mergeReviewVerdicts, scoreTrial } from "../scorers.ts";
 import { EVAL_TASKS, getTaskById, selectTasks } from "../tasks.ts";
 import type { EvalRunArtifact, LaunchExecution, RunConfig, TrialResult } from "../types.ts";
@@ -403,6 +403,81 @@ await test("buildPiArgs never emits `--` separator and guards leading `-`/`@` pr
 	const dashPrompt = buildPiArgs({ model: "openrouter/test", prompt: "--not-a-flag" });
 	assert.equal(dashPrompt.includes("--"), false);
 	assert.equal(dashPrompt[dashPrompt.length - 1], "\n--not-a-flag");
+});
+
+await test("provisionWorkspace creates a linked git worktree for E2E tasks (PPE-005)", () => {
+	const task = getTaskById("e2e-task-scheduler")!;
+	const ws = provisionWorkspace({ task, phaseLaunches: buildPhaseLaunches(dummyConfig) });
+	try {
+		const dotGit = path.join(ws.repoDir, ".git");
+		assert.ok(fs.existsSync(dotGit));
+		// Linked git worktrees have a `.git` file pointing to the primary repo's worktrees dir
+		assert.equal(fs.statSync(dotGit).isFile(), true);
+	} finally {
+		ws.cleanup();
+	}
+});
+
+await test("parseDeliveryReportMetrics extracts per-phase journey, repair rounds, adaptive retro, and cost split", () => {
+	const mockReport = {
+		schemaVersion: 2,
+		phase: "DONE",
+		status: "DONE",
+		acceptedRisks: [],
+		pendingIssue: null,
+		history: [{ to: "IMPLEMENT" }, { to: "VERIFY" }, { to: "REVIEW" }, { to: "CLOSE" }, { to: "RETRO" }, { to: "DONE" }],
+		steps: [
+			{ phase: "IMPLEMENT", attempt: 1, agent: "worker", verdict: "PASS", startedAt: 1000, endedAt: 11_000, usageDelta: { totalTokens: 20_000, cost: 0.002 } },
+			{ phase: "VERIFY", attempt: 1, agent: "fresh-verifier", verdict: "FAIL", startedAt: 12_000, endedAt: 22_000, usageDelta: { totalTokens: 15_000, cost: 0.0015 } },
+			{ phase: "IMPLEMENT", attempt: 2, agent: "worker", verdict: "PASS", startedAt: 23_000, endedAt: 31_000, usageDelta: { totalTokens: 12_000, cost: 0.0012 } },
+			{ phase: "VERIFY", attempt: 2, agent: "fresh-verifier", verdict: "PASS", startedAt: 32_000, endedAt: 40_000, usageDelta: { totalTokens: 14_000, cost: 0.0014 } },
+			{ phase: "REVIEW", attempt: 1, childIndex: 0, childCount: 2, agent: "reviewer", verdict: "PASS", startedAt: 41_000, endedAt: 50_000, usageDelta: { totalTokens: 18_000, cost: 0.0018 } },
+			{ phase: "REVIEW", attempt: 1, childIndex: 1, childCount: 2, agent: "reviewer", verdict: "PASS", startedAt: 41_000, endedAt: 52_000, usageDelta: { totalTokens: 19_000, cost: 0.0019 } },
+			{ phase: "CLOSE", attempt: 1, agent: "delegate", verdict: "MR_CREATED", startedAt: 53_000, endedAt: 60_000, usageDelta: { totalTokens: 10_000, cost: 0.001 } },
+			{ phase: "RETRO", attempt: 1, agent: "auto", verdict: "DONE", startedAt: 60_000, endedAt: 60_000 },
+		],
+		usage: {
+			attribution: "exact",
+			parentOverhead: { totalTokens: 25_000, cost: 0.0025 },
+			phaseStepsTotal: { totalTokens: 108_000, cost: 0.0108 },
+			deliveryTotal: { totalTokens: 133_000, cost: 0.0133 },
+		},
+	};
+	const outer = { ...emptyUsage(), totalTokens: 25_000, costUsd: 0.0025 };
+	const journey = parseDeliveryReportMetrics(mockReport, outer);
+	assert.equal(journey.finalPhase, "DONE");
+	assert.equal(journey.repairRounds, 1);
+	assert.equal(journey.verifyAttempts, 2);
+	assert.equal(journey.reviewAttempts, 1);
+	assert.equal(journey.adaptiveRetroUsed, true);
+	assert.equal(journey.totalDeliveryTokens, 133_000);
+	assert.ok(Math.abs(journey.totalDeliveryCostUsd - 0.0133) < 1e-9);
+	assert.equal(journey.phases.find((p) => p.phase === "REVIEW")?.childLaunches, 2);
+	assert.equal(journey.phases.find((p) => p.phase === "RETRO")?.autoCompleted, true);
+
+	const run: EvalRunArtifact = {
+		schemaVersion: 1,
+		runId: "e2e-test",
+		createdAt: new Date().toISOString(),
+		config: { ...dummyConfig, suite: "e2e" },
+		phaseLaunches: buildPhaseLaunches(dummyConfig),
+		trials: [{
+			taskId: "e2e-task-scheduler",
+			phase: "E2E",
+			rep: 1,
+			durationMs: 65_000,
+			usage: { ...outer, totalTokens: journey.totalDeliveryTokens, costUsd: journey.totalDeliveryCostUsd },
+			launches: [],
+			judgePayload: "",
+			score: { passed: true, reason: "E2E passed" },
+			e2eJourney: journey,
+		}],
+		summary: summarizeTrials([]),
+	};
+	const md = formatRunReport(run);
+	assert.match(md, /## E2E Delivery Experience/);
+	assert.match(md, /1 repair round\(s\)/);
+	assert.match(md, /DONE \(auto\)/);
 });
 
 console.log("All eval-harness tests passed.");

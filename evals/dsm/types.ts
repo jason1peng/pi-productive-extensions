@@ -100,6 +100,36 @@ export interface AccuracyScore {
 	adaptiveRetroUsed?: boolean;
 }
 
+export interface E2ePhaseMetric {
+	phase: string;
+	attempts: number;
+	childLaunches: number;
+	verdicts: string[];
+	durationMs: number;
+	tokens: number;
+	costUsd: number;
+	autoCompleted?: boolean;
+}
+
+export interface E2eJourneyMetrics {
+	finalPhase: string;
+	totalSteps: number;
+	repairRounds: number;
+	verifyAttempts: number;
+	reviewAttempts: number;
+	adaptiveRetroUsed: boolean;
+	acceptedRisksCount: number;
+	escalatedToDecision: boolean;
+	usageAttribution: string;
+	outerTokens: number;
+	outerCostUsd: number;
+	childTokens: number;
+	childCostUsd: number;
+	totalDeliveryTokens: number;
+	totalDeliveryCostUsd: number;
+	phases: E2ePhaseMetric[];
+}
+
 export interface TrialResult {
 	taskId: string;
 	phase: TaskPhase;
@@ -110,6 +140,7 @@ export interface TrialResult {
 	/** Captured git diff (for IMPLEMENT / E2E) or combined artifact text (for VERIFY / REVIEW / CLOSE) for judging. */
 	judgePayload: string;
 	score: AccuracyScore;
+	e2eJourney?: E2eJourneyMetrics;
 	infraError?: string;
 }
 

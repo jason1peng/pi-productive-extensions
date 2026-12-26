@@ -394,7 +394,7 @@ function usageBreakdownRows(steps: DeliveryReportStep[], parentOverhead?: UsageT
 }
 
 function usageUnavailableSteps(steps: DeliveryReportStep[]): DeliveryReportStep[] {
-	return steps.filter((step) => !usageForStep(step));
+	return steps.filter((step) => step.agent !== "auto" && !usageForStep(step));
 }
 
 function usagePhaseSummaries(rows: UsageBreakdownRow[]): UsagePhaseSummary[] {

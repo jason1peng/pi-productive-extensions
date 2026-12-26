@@ -224,6 +224,19 @@ function assertRuntimeIdentity(result: NormalizedResult, phase: string, config: 
 	if (result.child.agent !== ROUTE_AGENT[phase] || result.child.provider !== config.participant.provider || result.child.model !== expectedModel || result.child.thinking !== config.participant.thinking || result.child.context !== config.participant.context) throw new Error(`${phase} effective child identity/settings mismatch`);
 	if (result.outer.provider !== config.outer.provider || result.outer.model !== `${config.outer.provider}/${config.outer.model}`) throw new Error(`${phase} effective outer identity mismatch`);
 }
+function patchFreshVerifierFrontmatter(contents: string, launch: { tools: string[]; model: string; thinking: string }): string {
+	let patched = contents
+		.replace(/^tools:\s*.+$/m, `tools: ${launch.tools.join(", ")}`)
+		.replace(/^thinking:\s*.+$/m, `thinking: ${launch.thinking}`)
+		.replace(/^inheritSkills:\s*.+$/m, "inheritSkills: false");
+	if (/^model:\s*.+$/m.test(patched)) {
+		patched = patched.replace(/^model:\s*.+$/m, `model: ${launch.model}`);
+	} else {
+		patched = patched.replace(/^tools:\s*.+$/m, (match) => `${match}\nmodel: ${launch.model}`);
+	}
+	return patched;
+}
+
 async function stage7Run(phase: string, config: RealCanaryConfig, timeoutMs: number, maxAttempts: number): Promise<NormalizedResult> {
 	const actualAgent = ROUTE_AGENT[phase];
 	// The frozen Stage 7 result schema predates the package-owned fresh-verifier route.
@@ -236,11 +249,7 @@ async function stage7Run(phase: string, config: RealCanaryConfig, timeoutMs: num
 		const prelaunch = capturePrelaunchBinding(candidateScenario, run, config.routes, config.outer);
 		if (actualAgent === "fresh-verifier") {
 			const source = path.resolve(ROOT, "../../agents/fresh-verifier.md"); const target = path.join(run.env.PI_CODING_AGENT_DIR, "agents", "fresh-verifier.md");
-			let contents = fs.readFileSync(source, "utf8")
-				.replace(/^tools:\s*.+$/m, `tools: ${candidateScenario.launch.tools.join(", ")}`)
-				.replace(/^model:\s*.+$/m, `model: ${candidateScenario.launch.model}`)
-				.replace(/^thinking:\s*.+$/m, `thinking: ${candidateScenario.launch.thinking}`)
-				.replace(/^inheritSkills:\s*.+$/m, "inheritSkills: false");
+			const contents = patchFreshVerifierFrontmatter(fs.readFileSync(source, "utf8"), candidateScenario.launch);
 			fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, contents);
 		}
 		// The Stage 7 runtime explicitly loads the extension. A source-only shim prevents
@@ -283,7 +292,7 @@ interface ConnectedJourney { results: NormalizedResult[]; artifacts: string[]; h
 async function executeConnectedRuntime(scenario: ScenarioRecord, agent: string, run: ProvisionedRun): Promise<RuntimeRun> {
 	if (agent === "fresh-verifier") {
 		const source = path.resolve(ROOT, "../../agents/fresh-verifier.md"); const target = path.join(run.env.PI_CODING_AGENT_DIR, "agents", "fresh-verifier.md");
-		let contents = fs.readFileSync(source, "utf8").replace(/^tools:\s*.+$/m, `tools: ${scenario.launch.tools.join(", ")}`).replace(/^model:\s*.+$/m, `model: ${scenario.launch.model}`).replace(/^thinking:\s*.+$/m, `thinking: ${scenario.launch.thinking}`).replace(/^inheritSkills:\s*.+$/m, "inheritSkills: false");
+		const contents = patchFreshVerifierFrontmatter(fs.readFileSync(source, "utf8"), scenario.launch);
 		fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, contents);
 	}
 	const installed = process.env.PI_SUBAGENTS_ROOT ?? path.join(os.homedir(), ".pi", "agent", "npm", "node_modules", "pi-subagents");

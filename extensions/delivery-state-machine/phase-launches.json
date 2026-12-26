@@ -15,11 +15,13 @@
       "REVIEW": [
         {
           "agent": "reviewer",
-          "model": "openai-codex/gpt-5.6-luna"
+          "model": "openai-codex/gpt-5.6-luna",
+          "focus": "Correctness, requirement/plan alignment, behavioral verification evidence, test coverage, and candidate completeness"
         },
         {
           "agent": "reviewer",
-          "model": "openai-codex/gpt-5.6-luna"
+          "model": "openai-codex/gpt-5.6-luna",
+          "focus": "Regressions, edge cases, error/failure handling, data-loss/security/state boundaries, and maintainability/scope discipline"
         }
       ],
       "CLOSE": {

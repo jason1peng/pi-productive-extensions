@@ -116,6 +116,7 @@ interface ReportArtifacts {
 }
 
 type SessionStrategy = "reuse" | "fresh";
+type RetroMode = "adaptive" | "always";
 type ReviewMode = "fresh" | "verify_fix" | "clean_pass";
 
 interface DeliveryState {
@@ -128,6 +129,7 @@ interface DeliveryState {
 	maxRepairRounds: number;
 	maxPhaseRounds: PhaseRounds;
 	sessionStrategy?: SessionStrategy;
+	retroMode?: RetroMode;
 	lastImplementRunId?: string;
 	lastReviewRunIds?: Array<string | null>;
 	reviewCleanPassPending?: boolean;
@@ -174,6 +176,7 @@ interface NextAction {
 	model?: string;
 	thinking?: string;
 	context?: string;
+	focus?: string;
 	sessionStrategy?: SessionStrategy;
 	reviewMode?: ReviewMode;
 	resumeRunId?: string;
@@ -189,6 +192,7 @@ const START_PARAMS = Type.Object({
 	task: Type.String({ description: "Prepared delivery brief naming any authoritative source" }),
 	deliveryRoot: Type.Optional(Type.String({ description: "Absolute path to the pre-created dedicated git worktree every delivery phase must run in. The orchestrator creates the worktree; delivery never creates one. Omit only when the session cwd is already that worktree or the work is non-git." })),
 	sessionStrategy: Type.Optional(StringEnum(["reuse", "fresh"] as const, { description: "Subagent session strategy for repair and review rounds. Overrides configured default for this delivery." })),
+	retroMode: Type.Optional(StringEnum(["adaptive", "always"] as const, { description: "Retrospective policy: 'adaptive' (default) auto-records a lightweight retro on clean first-pass runs; 'always' runs the RETRO subagent on every delivery." })),
 	maxRepairRounds: Type.Optional(Type.Number({ description: "Legacy override: maximum repair loops for every phase" })),
 	maxRounds: Type.Optional(Type.Object({
 		IMPLEMENT: Type.Optional(Type.Number({ description: "Maximum IMPLEMENT attempts before stopping" })),
@@ -325,6 +329,7 @@ function toolStateSnapshot(state: DeliveryState): Partial<DeliveryState> {
 	};
 	if (state.artifactDir) snapshot.artifactDir = state.artifactDir;
 	if (state.sessionStrategy) snapshot.sessionStrategy = state.sessionStrategy;
+	if (state.retroMode) snapshot.retroMode = state.retroMode;
 	const lastImplementRunId = normalizeRunId(state.lastImplementRunId);
 	if (lastImplementRunId) snapshot.lastImplementRunId = lastImplementRunId;
 	const lastReviewRunIds = normalizeReviewRunIds(state.lastReviewRunIds);
@@ -387,6 +392,10 @@ function normalizeState(raw?: Partial<DeliveryState>): DeliveryState {
 		raw.sessionStrategy === "reuse" || raw.sessionStrategy === "fresh"
 			? raw.sessionStrategy
 			: undefined;
+	const retroMode: RetroMode | undefined =
+		raw.retroMode === "adaptive" || raw.retroMode === "always"
+			? raw.retroMode
+			: undefined;
 	const reviewAttempt = normalizeRound(raw.reviewAttempt);
 	const lastImplementRunId = normalizeRunId(raw.lastImplementRunId);
 	const lastReviewRunIds = normalizeReviewRunIds(raw.lastReviewRunIds);
@@ -397,6 +406,7 @@ function normalizeState(raw?: Partial<DeliveryState>): DeliveryState {
 		phase: restoredPhase,
 		reviewAttempt,
 		sessionStrategy,
+		retroMode,
 		lastImplementRunId,
 		lastReviewRunIds,
 		reviewCleanPassPending,
@@ -612,6 +622,7 @@ interface DeliveryConfig {
 	artifactRootBaseDir?: string;
 	maxRounds?: Partial<PhaseRounds>;
 	sessionStrategy?: SessionStrategy;
+	retroMode?: RetroMode;
 }
 
 const DEFAULT_ARTIFACT_ROOT = path.join(os.homedir(), CONFIG_DIR_NAME, "delivery-run");
@@ -630,6 +641,7 @@ function readDeliveryConfigFile(filePath: string, artifactRootBaseDir: string): 
 			maxRounds?: unknown;
 			phaseMaxRounds?: unknown;
 			sessionStrategy?: unknown;
+			retroMode?: unknown;
 		};
 		const artifactRoot = typeof parsed.artifactRoot === "string"
 			? parsed.artifactRoot
@@ -646,10 +658,15 @@ function readDeliveryConfigFile(filePath: string, artifactRootBaseDir: string): 
 			parsed.sessionStrategy === "reuse" || parsed.sessionStrategy === "fresh"
 				? parsed.sessionStrategy
 				: undefined;
+		const retroMode: RetroMode | undefined =
+			parsed.retroMode === "adaptive" || parsed.retroMode === "always"
+				? parsed.retroMode
+				: undefined;
 		return {
 			...(artifactRoot ? { artifactRoot, artifactRootBaseDir } : {}),
 			...(Object.keys(maxRounds).length ? { maxRounds } : {}),
 			...(sessionStrategy ? { sessionStrategy } : {}),
+			...(retroMode ? { retroMode } : {}),
 		};
 	} catch (error) {
 		console.error(`Warning: could not parse delivery-state-machine config ${filePath}: ${error instanceof Error ? error.message : String(error)}`);
@@ -1069,20 +1086,29 @@ Repair instructions:
 ${PROJECT_HARNESS_CONTRACT}${outputContract}${CHILD_PROMPT_AUTHORITY_SUFFIX}`;
 }
 
+function launchFocusLine(focus?: string): string {
+	const trimmed = focus?.trim();
+	return trimmed
+		? `\n- Primary review lens for this child: ${trimmed}. Prioritize this angle deeply while still reporting any clear in-scope blocker you encounter.`
+		: "";
+}
+
 function reviewVerifyFixResumePrompt(
 	state: DeliveryState,
 	attempt: number,
 	artifactPath: string | undefined,
 	parallelInfo?: { index: number; total: number; aggregatePath: string },
+	focus?: string,
 ): string {
 	const latestVerifyArtifact = latestReportedPhaseArtifact(state, "VERIFY");
 	const verifyLine = latestVerifyArtifact
 		? `\nLatest verification evidence artifact (inspect alongside the current diff): ${latestVerifyArtifact}`
 		: "";
+	const focusInstruction = launchFocusLine(focus);
 	const outputContract = parallelInfo
-		? `\n\nParallel phase instruction:\n- You are child ${parallelInfo.index + 1}/${parallelInfo.total} for phase REVIEW attempt ${attempt}; work independently from the other parallel child outputs.\n- Use or return this unique attempt-specific artifact path for your result: ${artifactPath ?? "<missing artifact path>"}.\n- Do not overwrite earlier review attempt artifacts or write to the planned aggregate phase artifact path ${parallelInfo.aggregatePath}; the parent/orchestrator owns it.`
+		? `\n\nParallel phase instruction:\n- You are child ${parallelInfo.index + 1}/${parallelInfo.total} for phase REVIEW attempt ${attempt}; work independently from the other parallel child outputs.${focusInstruction}\n- Use or return this unique attempt-specific artifact path for your result: ${artifactPath ?? "<missing artifact path>"}.\n- Do not overwrite earlier review attempt artifacts or write to the planned aggregate phase artifact path ${parallelInfo.aggregatePath}; the parent/orchestrator owns it.`
 		: artifactPath
-			? `\n\nArtifact contract:\n- Write your result to exactly this attempt-specific path: ${artifactPath}\n- Do not overwrite earlier review attempt artifacts.\n- This exact planned path is required when reporting this phase.`
+			? `\n\nArtifact contract:${focusInstruction}\n- Write your result to exactly this attempt-specific path: ${artifactPath}\n- Do not overwrite earlier review attempt artifacts.\n- This exact planned path is required when reporting this phase.`
 			: "";
 	return `Resume REVIEW for stage 1 (verify_fix), attempt ${attempt}. Be read-only: do not edit source files or mutate git state.
 
@@ -1107,7 +1133,7 @@ function parallelChildPrompt(basePrompt: string, state: DeliveryState, launch: L
 	return `${basePrompt}
 
 Parallel phase instruction:
-- You are child ${index + 1}/${total} for phase ${state.phase} attempt ${attempt}; work independently from the other parallel child outputs.
+- You are child ${index + 1}/${total} for phase ${state.phase} attempt ${attempt}; work independently from the other parallel child outputs.${launchFocusLine(launch.focus)}
 - Use or return this unique attempt-specific artifact path for your result: ${artifactPath}.
 - Do not write to the planned aggregate phase artifact path ${aggregatePath}; the parent/orchestrator owns it.${CHILD_PROMPT_AUTHORITY_SUFFIX}`;
 }
@@ -1225,7 +1251,7 @@ function nextAction(state: DeliveryState): NextAction {
 				: undefined;
 			const childResumeRef = childResumeRunId ? deliveryResumeRef(state, state.phase, attempt, index) : undefined;
 			const childResumePrompt = childResumeRunId
-				? reviewVerifyFixResumePrompt(state, attempt, artifactPath, { index, total: allLaunches.length, aggregatePath })
+				? reviewVerifyFixResumePrompt(state, attempt, artifactPath, { index, total: allLaunches.length, aggregatePath }, launch.focus)
 				: undefined;
 			return {
 				...launch,
@@ -1244,7 +1270,7 @@ function nextAction(state: DeliveryState): NextAction {
 	const primaryResumePrompt = !parallel && primaryResumeRunId
 		? (state.phase === "IMPLEMENT"
 			? implementResumePrompt(state, attempt, singleArtifact)
-			: reviewVerifyFixResumePrompt(state, attempt, singleArtifact))
+			: reviewVerifyFixResumePrompt(state, attempt, singleArtifact, undefined, primaryLaunch.focus))
 		: undefined;
 	let orchestratorInstruction = config.orchestratorInstruction(context);
 	if (state.phase === "IMPLEMENT" && primaryResumeRunId && primaryResumeRef) {
@@ -1266,8 +1292,8 @@ function nextAction(state: DeliveryState): NextAction {
 		: reportInstructionForPhase(state, state.phase, launches.length);
 	const childPrompt = promptForLaunch(primaryLaunch);
 	const singlePrompt = singleArtifact
-		? `${childPrompt}\n\nArtifact contract:\n- Write your result to exactly this path: ${singleArtifact}\n- This exact planned path is required when reporting this phase.${CHILD_PROMPT_AUTHORITY_SUFFIX}`
-		: `${childPrompt}${CHILD_PROMPT_AUTHORITY_SUFFIX}`;
+		? `${childPrompt}\n\nArtifact contract:${launchFocusLine(primaryLaunch.focus)}\n- Write your result to exactly this path: ${singleArtifact}\n- This exact planned path is required when reporting this phase.${CHILD_PROMPT_AUTHORITY_SUFFIX}`
+		: `${childPrompt}${launchFocusLine(primaryLaunch.focus)}${CHILD_PROMPT_AUTHORITY_SUFFIX}`;
 	return {
 		phase: state.phase,
 		launchRef,
@@ -1277,6 +1303,7 @@ function nextAction(state: DeliveryState): NextAction {
 		model: primaryLaunch.model,
 		thinking: primaryLaunch.thinking,
 		context: primaryLaunch.context,
+		...(primaryLaunch.focus ? { focus: primaryLaunch.focus } : {}),
 		sessionStrategy,
 		...(reviewMode ? { reviewMode } : {}),
 		...(primaryResumeRunId ? { resumeRunId: primaryResumeRunId } : {}),
@@ -2322,11 +2349,12 @@ function recordReportedSteps(state: DeliveryState, ctx: ExtensionContext, params
 function formatNextAction(state: DeliveryState): string {
 	const action = nextAction(state);
 	if (!isRunnablePhase(state.phase)) return action.orchestratorInstruction;
-	const launchOne = (launch: { agent?: string; model?: string; thinking?: string; context?: string; acceptance?: false }) => [
+	const launchOne = (launch: { agent?: string; model?: string; thinking?: string; context?: string; focus?: string; acceptance?: false }) => [
 		`agent=${launch.agent}`,
 		launch.model ? `model=${launch.model}` : undefined,
 		launch.thinking ? `thinking=${launch.thinking}` : undefined,
 		launch.context ? `context=${launch.context}` : undefined,
+		launch.focus ? `focus=${JSON.stringify(launch.focus)}` : undefined,
 		launch.acceptance === false ? "acceptance=false" : undefined,
 	].filter(Boolean).join(", ");
 	const launch = action.parallel?.length
@@ -2371,6 +2399,73 @@ function applyAutoRepairDecision(state: DeliveryState, pending: PendingIssue): b
 		artifact: pending.artifact,
 	});
 	return true;
+}
+
+function isCleanFirstPassForAdaptiveRetro(state: DeliveryState): boolean {
+	if (state.verifyRound > 1 || state.reviewRound > 1 || (state.reviewAttempt ?? 1) > 1) return false;
+	if (completedImplementationReports(state) > 1) return false;
+	if (state.acceptedRisks.length > 0) return false;
+	for (const entry of state.history) {
+		if (
+			entry.event === "decision"
+			|| entry.event === "auto_repair"
+			|| entry.event === "repair_budget_extension"
+			|| entry.event === "clean_pass_review"
+		) return false;
+		if (entry.event === "report" && entry.verdict && (isFail(entry.verdict) || entry.verdict === "PASS_WITH_NON_BLOCKING_NOTES")) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function recordAutoRetro(state: DeliveryState): void {
+	const attempt = phaseAttemptForStep(state, "RETRO");
+	const artifactPath = state.artifactDir ? path.join(state.artifactDir, phaseArtifactFilename("RETRO", attempt)) : undefined;
+	const summary = "Clean first-pass delivery with no gate failures, repair loops, non-blocking notes, or accepted risks; full retrospective subagent skipped by adaptive retro policy.";
+	if (artifactPath) {
+		const markdown = `${renderPhaseArtifactMarkdown("RETRO", "DONE", {
+			Outcome: summary,
+			"Improvement candidates": "none",
+			"Plan-quality lessons": "none",
+			"Critical fixes": "none",
+			"Residual risks": "none",
+			Recommendations: "none",
+		})}
+## Project harness discovery and compliance
+- Discovery scope checked: adaptive auto-retro (prior phase artifacts verified)
+- Entry points discovered: see prior phase artifacts
+- Mandatory references followed: see prior phase artifacts
+- Phase-relevant rules applied: adaptive retro skipped full subagent on clean first-pass delivery
+- Conflicts, gaps, or unreadable instructions: none
+- Outcome: none discovered
+`;
+		writeFileAtomically(artifactPath, markdown);
+	}
+	const now = Date.now();
+	state.steps.push({
+		id: plannedStepId("RETRO", attempt),
+		phase: "RETRO",
+		attempt,
+		agent: "auto",
+		model: "deterministic",
+		status: "reported",
+		verdict: "DONE",
+		summary,
+		...(artifactPath ? { artifact: artifactPath } : {}),
+		startedAt: now,
+		endedAt: now,
+		usageAttribution: "unavailable",
+	});
+	addHistory(state, {
+		phase: "RETRO",
+		event: "report",
+		verdict: "DONE",
+		summary,
+		artifact: artifactPath,
+	});
+	state.phase = "DONE";
+	state.active = false;
 }
 
 function transitionAfterReport(state: DeliveryState, params: { phase: Phase; verdict?: Verdict; summary: string; artifact?: string; recommendedDecision?: Decision; subagentRunId?: string; stepUsage?: Array<{ stepId?: string; childIndex?: number; artifact?: string; subagentRunId?: string }> }) {
@@ -2506,6 +2601,10 @@ function transitionAfterReport(state: DeliveryState, params: { phase: Phase; ver
 
 	if (params.phase === "CLOSE") {
 		if (isPass(params.verdict)) {
+			if ((state.retroMode ?? "adaptive") === "adaptive" && isCleanFirstPassForAdaptiveRetro(state)) {
+				recordAutoRetro(state);
+				return;
+			}
 			state.phase = "RETRO";
 			return;
 		}
@@ -2773,7 +2872,7 @@ function sumUsageTotals(usages: UsageTotals[]): UsageTotals | undefined {
 function reportUsageSnapshot(state: DeliveryState, ctx: ExtensionContext): ReportUsageSnapshot {
 	const currentSessionTotals = collectSessionUsage(ctx);
 	const sinceDeliveryStart = currentSessionTotals && state.usageAtStart ? subtractUsageTotals(currentSessionTotals, state.usageAtStart) : undefined;
-	const deliveryChildren = state.steps.filter((step) => (step.status === "planned" || step.status === "reported") && step.agent !== "aggregate");
+	const deliveryChildren = state.steps.filter((step) => (step.status === "planned" || step.status === "reported") && step.agent !== "aggregate" && step.agent !== "auto");
 	const reportedChildren = deliveryChildren.filter((step) => step.status === "reported");
 	const exactChildren = usageStepsForTotals(reportedChildren.filter((step) => step.usageAttribution === "exact"));
 	const childUsageComplete = deliveryChildren.length > 0 && exactChildren.length === deliveryChildren.length;
@@ -3357,6 +3456,10 @@ export default function deliveryStateMachine(pi: ExtensionAPI, runCmuxCommand: C
 			state.sessionStrategy = requestedSessionStrategy === "reuse" || requestedSessionStrategy === "fresh"
 				? requestedSessionStrategy
 				: deliveryConfig.sessionStrategy ?? "fresh";
+			const requestedRetroMode = (params as { retroMode?: unknown }).retroMode;
+			state.retroMode = requestedRetroMode === "adaptive" || requestedRetroMode === "always"
+				? requestedRetroMode
+				: deliveryConfig.retroMode ?? "adaptive";
 			const phaseConfigBundle = loadPhaseConfigBundle();
 			state.phaseLaunches = phaseConfigBundle.launches;
 			state.launchProfile = phaseConfigBundle.profileResolution;

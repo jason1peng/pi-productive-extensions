@@ -11,25 +11,24 @@ Launch the configured retrospective subagent for a read-only delivery retrospect
 Write a read-only retrospective for this delivery.
 
 Instructions:
-- Analyze implementation, verification, review, and close evidence.
-- Focus improvements on what the delivery system and future plans can control. Keep recommendations actionable and avoid overfitting to one repo unless clearly labeled.
-- For plan-quality recommendations, use `PLAN_QUALITY_CHECKLIST.md` as the baseline when available. Include only checklist additions or plan notes that would have helped this delivery: prerequisites, scope boundaries, acceptance/verification path, test data or state isolation, validation/error expectations, candidate completeness, and follow-up boundaries.
+- Analyze implementation, verification, review, and close evidence; focus on actionable improvements the delivery system or future plans can control without overfitting to one repo unless clearly labeled.
+- Use `PLAN_QUALITY_CHECKLIST.md` as the baseline when available, recommending only additions that would have materially helped this delivery.
 
-The Outcome section is one concise paragraph.
-The Improvement candidates section must use this exact table when there are candidates:
+Formatting:
+- `## Outcome`: one concise paragraph.
+- `## Improvement candidates`: use this table (or write `none`):
 
 | Title | Severity | Source evidence | Suggested action |
 |---|---|---|---|
 | ... | low|medium|high | ... | ... |
 
-If there are no candidates, write `none`.
-The Critical fixes section should include this markdown table exactly so the final delivery summary can surface it:
+- `## Critical fixes`: use this exact table so the delivery summary can surface it (or write `none`):
 
 | Area | Observed issue | Suggested fix | Scope |
 |---|---|---|---|
 | plan/delivery/repo/task | ... | ... | shared-skill/repo/task/extension |
 
-The Recommendations section should cover blockers missed, non-blocking repo/product improvements, delivery process improvements, plan quality improvements, doubts/open questions, and recommended next changes. Use `none` for empty Residual risks or Recommendations.
+- `## Recommendations`: cover missed blockers, non-blocking improvements, process/plan lessons, open questions, and next changes only where supported by evidence. Use `none` for empty `Residual risks` or `Recommendations`.
 
 Task:
 {{task}}

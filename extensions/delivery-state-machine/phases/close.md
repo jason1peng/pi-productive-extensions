@@ -11,26 +11,11 @@ Launch the configured close subagent only if verification passed and review has 
 Close this delivery.
 
 Instructions:
-- Proceed only if final verification passed and final review has no blockers.
-- Run fast CI-equivalent local verification for changed areas after the final code change.
-- Before commit/MR, inspect candidate completeness with git status/diff. Do not close with required source, test, config, script, or doc files untracked or missing from the candidate diff.
-- Commit only relevant files, push the branch, and create an MR/PR when applicable.
-- For non-repo or no-diff tasks, close without push/MR.
-- Remote CI is informational only and does not need to finish before close unless the user explicitly asks.
-- Report MR/PR link, branch, commit, and checks; or explain why no MR/PR was needed.
-- If no MR/PR is needed for a non-repo or no-diff task, treat close as PASS and explain why in the summary.
-
-The Close-readiness checklist section must include:
-- Local fast verification passed after the final code change: yes/no, command + result
-- Code changed after that verification: yes/no
-- Final candidate completeness checked: yes/no/not a git repo; required new files tracked and untracked files explained
-- Smoke test handled for UI/API-visible changes: run/skipped/not applicable + reason
-- Review/verification blockers unresolved: yes/no
-- Worktree clean before/after commit: yes/no
-- Branch pushed and MR/PR created when applicable: yes/no/not applicable + link or reason
-- Remote CI status: informational only; do not wait for CI unless the user explicitly asks. If running, write "running, not waited for by design because local verification passed".
-
-The Branch / commit / PR section must include parseable branch, commit, and PR/MR URL lines when applicable. Use `none` for empty Residual risks.
+- Proceed only if final verification passed and final review has no unresolved blockers.
+- Run fast CI-equivalent local verification for changed areas after the final code change, and inspect `git status`/`git diff` so no required file is left untracked or missing.
+- Commit only relevant files, push the branch, and create an MR/PR when applicable. Treat remote CI as informational unless the user explicitly asks to wait.
+- For non-repo or no-diff tasks, close as `DONE` without push/MR and explain why in `## Summary`.
+- Include parseable branch, commit, and PR/MR URL lines in `## Branch / commit / PR` when applicable, and concise close-readiness facts in `## Close-readiness checklist`. Use `none` for empty `Residual risks`.
 
 Task:
 {{task}}

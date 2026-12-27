@@ -157,7 +157,7 @@ User-space phase prompt, launch profile, model, thinking, and context overrides 
 - [Delivery report schema](../../docs/delivery-report-schema-v2.md) — stable structured report contract.
 - [Compatibility baseline](COMPATIBILITY_BASELINE.md) — preserved commands, tools, state, and report behavior.
 - [Improvement plan](IMPROVEMENT_PLAN.md) — staged roadmap and acceptance gates.
-- [Delivery-agent quality framework](benchmarks/agent-quality/README.md) — historical/frozen comparison inputs, reports, and model-quality preservation checks.
+- [DSM Evaluation Harness](../../evals/dsm/README.md) — speed, accuracy, and blinded pairwise quality evals for prompt and per-phase model changes.
 
 ## Development
 

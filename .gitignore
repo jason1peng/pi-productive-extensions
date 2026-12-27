@@ -1,5 +1,7 @@
 node_modules/
 .pi-subagents/
+evals/dsm/runs/
+evals/dsm/datasets/
 .DS_Store
 *.log
 .env

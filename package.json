@@ -17,12 +17,7 @@
   },
   "scripts": {
     "test": "bash scripts/test-with-host-modules.sh",
-    "eval:models:validate": "bun extensions/delivery-state-machine/benchmarks/model-quality/run.ts validate",
-    "eval:models:fake-full": "bun extensions/delivery-state-machine/benchmarks/model-quality/run.ts fake-full",
-    "eval:models:audit": "bun extensions/delivery-state-machine/benchmarks/model-quality/run.ts audit",
-    "eval:models:audit-real": "bun extensions/delivery-state-machine/benchmarks/model-quality/run.ts audit-real",
-    "eval:models:bootstrap:canary": "bun extensions/delivery-state-machine/benchmarks/model-quality/run.ts bootstrap-canary",
-    "eval:models:bootstrap:e2e": "bun extensions/delivery-state-machine/benchmarks/model-quality/run.ts bootstrap-e2e",
+    "eval:dsm": "bun evals/dsm/cli.ts",
     "report-viewer": "bun apps/report-viewer/src/server.ts",
     "report-viewer:migrate": "bun apps/report-viewer/scripts/migrate-delivery-reports.ts",
     "report-viewer:tailscale": "bash apps/report-viewer/scripts/tailscale.sh",
@@ -30,7 +25,6 @@
     "verify": "npm run test && npm run report-viewer:verify"
   },
   "dependencies": {
-    "pi-subagents": "0.71.0",
-    "promptfoo": "0.121.19"
+    "pi-subagents": "0.71.0"
   }
 }

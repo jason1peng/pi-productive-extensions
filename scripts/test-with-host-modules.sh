@@ -32,3 +32,4 @@ bun "$ROOT/extensions/delivery-state-machine/tests/delivery-state-machine.test.t
 bun "$ROOT/evals/dsm/tests/eval-harness.test.ts"
 bun "$ROOT/extensions/session-usage/tests/session-usage.test.ts"
 bun "$ROOT/extensions/git-cleanup/tests/git-cleanup.test.ts"
+bun "$ROOT/extensions/herdr-subagent-state/tests/herdr-subagent-state.test.ts"

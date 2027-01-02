@@ -49,4 +49,4 @@ No configuration or commands. The extension activates only when herdr injects:
 bun extensions/herdr-subagent-state/tests/herdr-subagent-state.test.ts
 ```
 
-The tests cover session-before-state ordering, session-change detection, monotonic wall-clock `seq`, blocked precedence, async subagent and child tracking with idle debounce, session-id fallback, queue coalescing under a slow session send, failed-session-report retry ordering (including preserved `session_start_source` and state-seq bump), and listener disposal on `session_shutdown`.
+The tests cover session-before-state ordering (including a second session switch arriving during an in-flight session send), session-change detection, monotonic wall-clock `seq`, blocked precedence, async subagent and child tracking with idle debounce, session-id fallback, queue coalescing under a slow session send, failed-session-report retry ordering (including preserved `session_start_source` and state-seq bump), and listener disposal on `session_shutdown`.

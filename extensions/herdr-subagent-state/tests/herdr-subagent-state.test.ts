@@ -309,6 +309,7 @@ await runTest("failed session report is retried before the next state report", a
 	await reporter.flush();
 	assert.deepEqual(methods(requests), ["pane.report_agent_session", "pane.report_agent"]);
 	assert.equal(requests[0]!.params.agent_session_path, SESSION_A);
+	assert.equal(requests[0]!.params.session_start_source, "startup");
 	assert.equal(requests[1]!.params.state, "working");
 
 	// Once delivered, later turns do not repeat the session report.
@@ -354,6 +355,57 @@ await runTest("retried session report keeps the following state report above its
 		Number(state.params.seq) > Number(session.params.seq),
 		`state seq ${state.params.seq} must exceed retried session seq ${session.params.seq}`,
 	);
+});
+
+await runTest("session queued during an in-flight session send is not overtaken by a state", async () => {
+	let releaseFirstSession: (() => void) | undefined;
+	let sessionSends = 0;
+	const requests: HerdrRequest[] = [];
+	const reporter = createHerdrReporter({
+		paneId: PANE_ID,
+		source: HERDR_SOURCE,
+		now: () => 1000,
+		sendRequest: (request) => {
+			if (request.method === "pane.report_agent_session") {
+				sessionSends += 1;
+				if (sessionSends === 1) {
+					return new Promise<boolean>((resolve) => {
+						releaseFirstSession = () => {
+							requests.push(request);
+							resolve(true);
+						};
+					});
+				}
+			}
+			requests.push(request);
+			return Promise.resolve(true);
+		},
+	});
+
+	reporter.sessionStart({ reason: "startup" }, makeContext(SESSION_A, { idle: true }));
+	// A second session switch arrives while the first session report is in flight.
+	reporter.sessionStart({ reason: "new" }, makeContext(SESSION_B, { idle: true }));
+	assert.equal(requests.length, 0);
+
+	releaseFirstSession!();
+	await reporter.flush();
+
+	assert.deepEqual(methods(requests), [
+		"pane.report_agent_session",
+		"pane.report_agent_session",
+		"pane.report_agent",
+	]);
+	assert.equal(requests[0]!.params.agent_session_path, SESSION_A);
+	assert.equal(requests[1]!.params.agent_session_path, SESSION_B);
+	assert.equal(requests[1]!.params.session_start_source, "new");
+	assert.equal(requests[2]!.params.agent_session_path, SESSION_B);
+	assert.equal(requests[2]!.params.state, "idle");
+	const seqs = requests.map((request) => Number(request.params.seq));
+	for (let i = 1; i < seqs.length; i++) {
+		assert.ok(seqs[i]! > seqs[i - 1]!, `seq ${seqs[i]} should exceed ${seqs[i - 1]}`);
+	}
+	// The state referencing session B must not precede session B's report.
+	assert.ok(requests.indexOf(requests[2]!) > requests.indexOf(requests[1]!));
 });
 
 await runTest("session_shutdown unsubscribes herdr event listeners on the shared bus", async () => {

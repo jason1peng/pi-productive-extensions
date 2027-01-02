@@ -121,6 +121,7 @@ export function createHerdrReporter(options: HerdrReporterOptions) {
 	let currentAgentSessionId: string | undefined;
 	let currentAgentSessionPath: string | undefined;
 	let lastReportedSessionKey: string | undefined;
+	let pendingSessionStartKey: string | undefined;
 	let pendingSessionStartSource: string | undefined;
 
 	let rootSession = false;
@@ -226,16 +227,19 @@ export function createHerdrReporter(options: HerdrReporterOptions) {
 		});
 	}
 
+	function pendingSourceForKey(key: string): string | undefined {
+		return pendingSessionStartKey === key ? pendingSessionStartSource : undefined;
+	}
+
 	async function drainReportQueue(): Promise<void> {
 		while (queuedSession || queuedState) {
 			// Retry a failed session report ahead of the next state report. The
-			// state's seq is bumped above the retry so herdr does not ignore it as
-			// stale (herdr drops reports with seq <= the last accepted seq).
+			// state's seq is bumped when the session report is dequeued below, so
+			// herdr does not ignore it as stale.
 			if (!queuedSession && queuedState) {
 				const key = sessionRefKey();
 				if (key && key !== lastReportedSessionKey) {
-					queuedSession = { key, sessionStartSource: pendingSessionStartSource, seq: nextReportSeq() };
-					queuedState.seq = nextReportSeq();
+					queuedSession = { key, sessionStartSource: pendingSourceForKey(key), seq: nextReportSeq() };
 				}
 			}
 			if (queuedSession) {
@@ -245,11 +249,23 @@ export function createHerdrReporter(options: HerdrReporterOptions) {
 				// duplicate session report; restore on failure so the next event retries.
 				const previousKey = lastReportedSessionKey;
 				lastReportedSessionKey = nextSession.key;
+				// Keep any waiting state report above the session report we send now.
+				if (queuedState) {
+					queuedState.seq = nextReportSeq();
+				}
 				const delivered = await sendSessionReport(nextSession.sessionStartSource, nextSession.seq);
 				if (delivered === false) {
 					lastReportedSessionKey = previousKey;
-				} else {
+				} else if (nextSession.key === pendingSessionStartKey) {
+					pendingSessionStartKey = undefined;
 					pendingSessionStartSource = undefined;
+				}
+				// A newer session report queued during the send goes next, and after a
+				// successful send re-evaluate so a queued session always precedes its
+				// state. After a failure with no newer session, fall through and send a
+				// waiting state once instead of retrying in a tight loop.
+				if (queuedSession || delivered !== false) {
+					continue;
 				}
 			}
 			if (queuedState) {
@@ -267,7 +283,7 @@ export function createHerdrReporter(options: HerdrReporterOptions) {
 
 	// Returns true when a session report was queued. The key is marked in-flight
 	// during the send and rolled back on failure so the next event retries; the
-	// session start source is retained for that retry.
+	// session start source is retained for retries of the same session key.
 	function queueSessionReport(sessionStartSource?: string, force = false): boolean {
 		const key = sessionRefKey();
 		if (!key) {
@@ -279,8 +295,11 @@ export function createHerdrReporter(options: HerdrReporterOptions) {
 		if (!force && queuedSession?.key === key) {
 			return true;
 		}
-		pendingSessionStartSource = sessionStartSource;
-		queuedSession = { key, sessionStartSource, seq: nextReportSeq() };
+		if (sessionStartSource !== undefined || key !== pendingSessionStartKey) {
+			pendingSessionStartKey = key;
+			pendingSessionStartSource = sessionStartSource;
+		}
+		queuedSession = { key, sessionStartSource: sessionStartSource ?? pendingSourceForKey(key), seq: nextReportSeq() };
 		ensureDrain();
 		return true;
 	}

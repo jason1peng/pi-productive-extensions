@@ -319,6 +319,43 @@ await runTest("failed session report is retried before the next state report", a
 	assert.deepEqual(methods(requests), ["pane.report_agent", "pane.report_agent"]);
 });
 
+await runTest("retried session report keeps the following state report above its seq", async () => {
+	let sessionDelivered = false;
+	const requests: HerdrRequest[] = [];
+	const reporter = createHerdrReporter({
+		paneId: PANE_ID,
+		source: HERDR_SOURCE,
+		now: () => 1000,
+		sendRequest: async (request) => {
+			if (request.method === "pane.report_agent_session" && !sessionDelivered) {
+				return false;
+			}
+			requests.push(request);
+			return true;
+		},
+	});
+
+	reporter.sessionStart({ reason: "startup" }, makeContext(SESSION_A, { idle: true }));
+	await reporter.flush();
+	// Session send failed, so only the idle state went out.
+	assert.deepEqual(methods(requests), ["pane.report_agent"]);
+	requests.length = 0;
+
+	// A state-only event (no session ref change) triggers the synthesized retry.
+	sessionDelivered = true;
+	reporter.asyncStarted({ id: "run1" });
+	await reporter.flush();
+	assert.deepEqual(methods(requests), ["pane.report_agent_session", "pane.report_agent"]);
+	const session = requests[0]!;
+	const state = requests[1]!;
+	assert.equal(session.params.session_start_source, "startup");
+	assert.equal(state.params.state, "working");
+	assert.ok(
+		Number(state.params.seq) > Number(session.params.seq),
+		`state seq ${state.params.seq} must exceed retried session seq ${session.params.seq}`,
+	);
+});
+
 await runTest("session_shutdown unsubscribes herdr event listeners on the shared bus", async () => {
 	const previousEnv = {
 		HERDR_ENV: process.env.HERDR_ENV,

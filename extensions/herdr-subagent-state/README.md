@@ -18,7 +18,7 @@ This extension therefore sends `pane.report_agent_session` itself:
 - on `session_start` (`/new`, `/resume`, `/fork`, `/reload`, startup), before the matching state report;
 - on `agent_start` when the session ref changed unexpectedly.
 
-Session and state reports share one serialized queue, and the latest state report is coalesced, so herdr always receives the session before a state that references it.
+Session and state reports share one serialized queue, and the latest state report is coalesced, so a state queued after a session report is never sent before it. If a session send fails, the next state report is still sent and the session report is retried ahead of the following state with fresh, strictly increasing `seq` values for both.
 
 ## Migration from the loose extension file
 
@@ -49,4 +49,4 @@ No configuration or commands. The extension activates only when herdr injects:
 bun extensions/herdr-subagent-state/tests/herdr-subagent-state.test.ts
 ```
 
-The tests cover session-before-state ordering, session-change detection, monotonic wall-clock `seq`, blocked precedence, async subagent and child tracking with idle debounce, session-id fallback, and queue coalescing under a slow session send.
+The tests cover session-before-state ordering, session-change detection, monotonic wall-clock `seq`, blocked precedence, async subagent and child tracking with idle debounce, session-id fallback, queue coalescing under a slow session send, failed-session-report retry ordering (including preserved `session_start_source` and state-seq bump), and listener disposal on `session_shutdown`.

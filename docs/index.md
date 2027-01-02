@@ -21,6 +21,7 @@ Start here when planning or implementing changes in this repository.
 - `extensions/delivery-state-machine/docs/index.md` — extension-specific guides, including user-space overrides.
 - `extensions/session-usage/README.md` — session/subagent usage data source, fields, token policy, and limitations.
 - `extensions/git-cleanup/README.md` — `/cleanup` post-merge worktree housekeeping command.
+- `extensions/herdr-subagent-state/README.md` — herdr Pi status companion: seq/session reporting rationale, events, state precedence, tests.
 - `apps/report-viewer/README.md` — running/configuring the viewer, routes, behavior, and safety gates.
 
 ## Directory map
@@ -28,6 +29,7 @@ Start here when planning or implementing changes in this repository.
 - `extensions/delivery-state-machine/` — Pi delivery orchestration extension, phase prompts, profile config, docs, and tests.
 - `extensions/session-usage/` — Pi session/subagent usage reporting extension and tests.
 - `extensions/git-cleanup/` — Pi command for post-merge git worktree cleanup.
+- `extensions/herdr-subagent-state/` — Companion to herdr's Pi integration: async subagent status and herdr session-ref reporting.
 - `apps/report-viewer/` — local delivery report dashboard, migration helper, and route/API tests.
 - `shared/` — dependency-light TypeScript helpers shared by extensions/apps.
 

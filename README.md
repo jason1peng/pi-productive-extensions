@@ -29,6 +29,12 @@ Post-merge housekeeping for local git worktrees.
 - Command: `/cleanup`
 - Details: [extensions/git-cleanup/README.md](extensions/git-cleanup/README.md)
 
+### herdr-subagent-state
+
+Companion to herdr's official Pi integration: keeps pane status `working` while async subagents run and re-reports the Pi session reference on session switches so herdr does not get stuck at `idle`.
+
+- Details: [extensions/herdr-subagent-state/README.md](extensions/herdr-subagent-state/README.md)
+
 ## Apps
 
 ### report-viewer
@@ -77,4 +83,4 @@ Git package usage is also supported:
 npm run verify
 ```
 
-`npm run verify` runs the delivery-state-machine, session-usage, and report-viewer test suites.
+`npm run verify` runs the delivery-state-machine, evals/dsm, session-usage, git-cleanup, herdr-subagent-state, and report-viewer test suites.

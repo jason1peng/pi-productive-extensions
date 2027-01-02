@@ -45,10 +45,10 @@ export interface ReporterContext {
 }
 
 export interface HerdrReporterOptions {
-	enabled: boolean;
 	paneId?: string;
 	source?: string;
-	sendRequest: (request: HerdrRequest) => Promise<void>;
+	/** Resolves true when herdr received the request; false lets session reports retry. */
+	sendRequest: (request: HerdrRequest) => Promise<boolean>;
 	now?: () => number;
 	idleDebounceMs?: number;
 }
@@ -60,6 +60,7 @@ interface QueuedState {
 }
 
 interface QueuedSession {
+	key: string;
 	sessionStartSource?: string;
 	seq: number;
 }
@@ -97,15 +98,15 @@ function sendRequestAttempt(endpoint: string, request: HerdrRequest, timeoutMs: 
 	});
 }
 
-async function sendHerdrRequest(endpoint: string, request: HerdrRequest): Promise<void> {
+async function sendHerdrRequest(endpoint: string, request: HerdrRequest): Promise<boolean> {
 	if (await sendRequestAttempt(endpoint, request, 500)) {
-		return;
+		return true;
 	}
-	await sendRequestAttempt(endpoint, request, 1500);
+	return sendRequestAttempt(endpoint, request, 1500);
 }
 
 export function createHerdrReporter(options: HerdrReporterOptions) {
-	const { enabled, paneId } = options;
+	const { paneId } = options;
 	const source = options.source ?? HERDR_SOURCE;
 	const sendRequest = options.sendRequest;
 	const now = options.now ?? (() => Date.now());
@@ -181,7 +182,7 @@ export function createHerdrReporter(options: HerdrReporterOptions) {
 		return undefined;
 	}
 
-	function sendState(state: AgentState, message: string | undefined, seq: number): Promise<void> {
+	function sendState(state: AgentState, message: string | undefined, seq: number): Promise<boolean> {
 		return sendRequest({
 			id: `${source}:subagent:${now()}:${Math.random().toString(36).slice(2)}`,
 			method: "pane.report_agent",
@@ -196,7 +197,7 @@ export function createHerdrReporter(options: HerdrReporterOptions) {
 		});
 	}
 
-	function sendSessionReport(sessionStartSource: string | undefined, seq: number): Promise<void> {
+	function sendSessionReport(sessionStartSource: string | undefined, seq: number): Promise<boolean> {
 		return sendRequest({
 			id: `${source}:subagent:session:${now()}:${Math.random().toString(36).slice(2)}`,
 			method: "pane.report_agent_session",
@@ -224,10 +225,25 @@ export function createHerdrReporter(options: HerdrReporterOptions) {
 
 	async function drainReportQueue(): Promise<void> {
 		while (queuedSession || queuedState) {
+			// Never let a state report carrying an unreported session jump ahead of
+			// its session report; retry here when an earlier session send failed.
+			if (!queuedSession && queuedState) {
+				const key = sessionRefKey();
+				if (key && key !== lastReportedSessionKey) {
+					queuedSession = { key, seq: nextReportSeq() };
+				}
+			}
 			if (queuedSession) {
 				const nextSession = queuedSession;
 				queuedSession = undefined;
-				await sendSessionReport(nextSession.sessionStartSource, nextSession.seq);
+				// Mark in-flight optimistically so concurrent events do not queue a
+				// duplicate session report; restore on failure so the next event retries.
+				const previousKey = lastReportedSessionKey;
+				lastReportedSessionKey = nextSession.key;
+				const delivered = await sendSessionReport(nextSession.sessionStartSource, nextSession.seq);
+				if (delivered === false) {
+					lastReportedSessionKey = previousKey;
+				}
 			}
 			if (queuedState) {
 				const nextState = queuedState;
@@ -242,7 +258,8 @@ export function createHerdrReporter(options: HerdrReporterOptions) {
 		ensureDrain();
 	}
 
-	// Returns true when a session report was queued.
+	// Returns true when a session report was queued. The reported key is only
+	// recorded after a successful send, so failed sends retry on the next event.
 	function queueSessionReport(sessionStartSource?: string, force = false): boolean {
 		const key = sessionRefKey();
 		if (!key) {
@@ -251,8 +268,10 @@ export function createHerdrReporter(options: HerdrReporterOptions) {
 		if (!force && key === lastReportedSessionKey) {
 			return false;
 		}
-		lastReportedSessionKey = key;
-		queuedSession = { sessionStartSource, seq: nextReportSeq() };
+		if (!force && queuedSession?.key === key) {
+			return true;
+		}
+		queuedSession = { key, sessionStartSource, seq: nextReportSeq() };
 		ensureDrain();
 		return true;
 	}
@@ -430,7 +449,6 @@ export function createHerdrReporter(options: HerdrReporterOptions) {
 	}
 
 	return {
-		enabled: enabled && !!paneId,
 		sessionStart,
 		agentStart,
 		agentSettled,
@@ -453,20 +471,28 @@ export default function herdrSubagentStateExtension(pi: ExtensionAPI) {
 
 	const endpoint = buildSocketEndpoint(socketPath!);
 	const reporter = createHerdrReporter({
-		enabled,
 		paneId,
 		source: HERDR_SOURCE,
 		sendRequest: (request) => sendHerdrRequest(endpoint, request),
 	});
 
-	pi.events.on(HERDR_BLOCKED_EVENT, (data) => reporter.blocked(data as { active?: boolean; label?: string }));
-	pi.events.on(ASYNC_STARTED_EVENT, (data) => reporter.asyncStarted(data as { id?: unknown; runId?: unknown }));
-	pi.events.on(ASYNC_COMPLETE_EVENT, (data) => reporter.asyncComplete(data as { runId?: unknown; id?: unknown }));
-	pi.events.on(CHILD_STATUS_EVENT, (data) =>
-		reporter.childStatus(data as { runId?: unknown; childId?: unknown; status?: unknown }),
-	);
+	// The extension event bus survives /reload, so drop our listeners when the
+	// replaced extension instance shuts down.
+	const disposers = [
+		pi.events.on(HERDR_BLOCKED_EVENT, (data) => reporter.blocked(data as { active?: boolean; label?: string })),
+		pi.events.on(ASYNC_STARTED_EVENT, (data) => reporter.asyncStarted(data as { id?: unknown; runId?: unknown })),
+		pi.events.on(ASYNC_COMPLETE_EVENT, (data) => reporter.asyncComplete(data as { runId?: unknown; id?: unknown })),
+		pi.events.on(CHILD_STATUS_EVENT, (data) =>
+			reporter.childStatus(data as { runId?: unknown; childId?: unknown; status?: unknown }),
+		),
+	];
 	pi.on("session_start", (event, ctx) => reporter.sessionStart(event, ctx));
 	pi.on("agent_start", (_event, ctx) => reporter.agentStart(ctx));
 	pi.on("agent_settled", (_event, ctx) => reporter.agentSettled(ctx));
-	pi.on("session_shutdown", () => reporter.sessionShutdown());
+	pi.on("session_shutdown", () => {
+		for (const dispose of disposers) {
+			dispose();
+		}
+		reporter.sessionShutdown();
+	});
 }

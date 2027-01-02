@@ -20,6 +20,10 @@ This extension therefore sends `pane.report_agent_session` itself:
 
 Session and state reports share one serialized queue, and the latest state report is coalesced, so herdr always receives the session before a state that references it.
 
+## Migration from the loose extension file
+
+If a machine still has the old loose file `~/.pi/agent/extensions/herdr-subagent-state.ts`, delete it after enabling this package extension. Otherwise Pi loads both copies and runs two competing state machines for the same pane.
+
 ## Configuration
 
 No configuration or commands. The extension activates only when herdr injects:

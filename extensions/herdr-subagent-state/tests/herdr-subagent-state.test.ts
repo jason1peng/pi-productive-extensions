@@ -7,8 +7,13 @@ import {
 } from "../index.ts";
 
 async function runTest(name: string, fn: () => void | Promise<void>) {
-	await fn();
-	console.log(`PASS ${name}`);
+	try {
+		await fn();
+		console.log(`PASS ${name}`);
+	} catch (error) {
+		console.error(`FAIL ${name}`);
+		throw error;
+	}
 }
 
 const PANE_ID = "wG:p8";
@@ -29,11 +34,11 @@ function makeContext(file: string | undefined, options: { idle?: boolean; mode?:
 function makeReporter(options: { now?: () => number; idleDebounceMs?: number } = {}) {
 	const requests: HerdrRequest[] = [];
 	const reporter = createHerdrReporter({
-		enabled: true,
 		paneId: PANE_ID,
 		source: HERDR_SOURCE,
 		sendRequest: async (request) => {
 			requests.push(request);
+			return true;
 		},
 		now: options.now,
 		idleDebounceMs: options.idleDebounceMs,
@@ -245,21 +250,20 @@ await runTest("slow session send keeps session ahead of queued states and coales
 	let releaseSession: (() => void) | undefined;
 	const requests: HerdrRequest[] = [];
 	const reporter = createHerdrReporter({
-		enabled: true,
 		paneId: PANE_ID,
 		source: HERDR_SOURCE,
 		now: () => 1000,
 		sendRequest: (request) => {
 			if (request.method === "pane.report_agent_session") {
-				return new Promise<void>((resolve) => {
+				return new Promise<boolean>((resolve) => {
 					releaseSession = () => {
 						requests.push(request);
-						resolve();
+						resolve(true);
 					};
 				});
 			}
 			requests.push(request);
-			return Promise.resolve();
+			return Promise.resolve(true);
 		},
 	});
 
@@ -275,4 +279,88 @@ await runTest("slow session send keeps session ahead of queued states and coales
 	assert.equal(requests[0]!.params.agent_session_path, SESSION_A);
 	assert.equal(requests[1]!.params.state, "blocked");
 	assert.equal(requests[1]!.params.message, "approval");
+});
+
+await runTest("failed session report is retried before the next state report", async () => {
+	let sessionDelivered = false;
+	const requests: HerdrRequest[] = [];
+	const reporter = createHerdrReporter({
+		paneId: PANE_ID,
+		source: HERDR_SOURCE,
+		now: () => 1000,
+		sendRequest: async (request) => {
+			if (request.method === "pane.report_agent_session" && !sessionDelivered) {
+				return false;
+			}
+			requests.push(request);
+			return true;
+		},
+	});
+
+	reporter.sessionStart({ reason: "startup" }, makeContext(SESSION_A, { idle: true }));
+	await reporter.flush();
+	// Session send failed, so only the idle state went out.
+	assert.deepEqual(methods(requests), ["pane.report_agent"]);
+	assert.equal(requests[0]!.params.state, "idle");
+
+	requests.length = 0;
+	sessionDelivered = true;
+	reporter.agentStart(makeContext(SESSION_A));
+	await reporter.flush();
+	assert.deepEqual(methods(requests), ["pane.report_agent_session", "pane.report_agent"]);
+	assert.equal(requests[0]!.params.agent_session_path, SESSION_A);
+	assert.equal(requests[1]!.params.state, "working");
+
+	// Once delivered, later turns do not repeat the session report.
+	requests.length = 0;
+	reporter.agentSettled(makeContext(SESSION_A, { idle: true }));
+	reporter.agentStart(makeContext(SESSION_A));
+	await reporter.flush();
+	assert.deepEqual(methods(requests), ["pane.report_agent", "pane.report_agent"]);
+});
+
+await runTest("session_shutdown unsubscribes herdr event listeners on the shared bus", async () => {
+	const previousEnv = {
+		HERDR_ENV: process.env.HERDR_ENV,
+		HERDR_PANE_ID: process.env.HERDR_PANE_ID,
+		HERDR_SOCKET_PATH: process.env.HERDR_SOCKET_PATH,
+	};
+	process.env.HERDR_ENV = "1";
+	process.env.HERDR_PANE_ID = PANE_ID;
+	process.env.HERDR_SOCKET_PATH = "/tmp/herdr-test.sock";
+	const disposed: string[] = [];
+	const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
+	const fakePi = {
+		events: {
+			on: (channel: string, _handler: (data: unknown) => void) => {
+				return () => {
+					disposed.push(channel);
+				};
+			},
+		},
+		on: (event: string, handler: (event: unknown, ctx: unknown) => void) => {
+			handlers.set(event, handler);
+			return () => {};
+		},
+	};
+	try {
+		const extension = (await import("../index.ts")).default;
+		extension(fakePi as never);
+		assert.deepEqual([...handlers.keys()].sort(), ["agent_settled", "agent_start", "session_shutdown", "session_start"]);
+		handlers.get("session_shutdown")!({ type: "session_shutdown" }, {});
+		assert.deepEqual(disposed.sort(), [
+			"herdr:blocked",
+			"subagent:async-complete",
+			"subagent:async-started",
+			"subagent:child-status",
+		]);
+	} finally {
+		for (const [key, value] of Object.entries(previousEnv)) {
+			if (value === undefined) {
+				delete process.env[key];
+			} else {
+				process.env[key] = value;
+			}
+		}
+	}
 });

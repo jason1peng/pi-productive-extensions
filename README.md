@@ -83,4 +83,4 @@ Git package usage is also supported:
 npm run verify
 ```
 
-`npm run verify` runs the delivery-state-machine, session-usage, and report-viewer test suites.
+`npm run verify` runs the delivery-state-machine, evals/dsm, session-usage, git-cleanup, herdr-subagent-state, and report-viewer test suites.
